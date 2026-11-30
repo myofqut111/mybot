@@ -397,6 +397,7 @@ class SlipNode(Node):
         if self.odom_guard is not None:
             self.odom_guard.set_frozen(False)
         self.trusted.note_release()
+        self._clear_costmaps(quiet=True)
         self._freeze_since = None
         self._freeze_timeout_warned = False
         ok = self.machine.request_reset(time.monotonic())
@@ -812,8 +813,10 @@ class SlipNode(Node):
                     self.get_logger().info(
                         '解冻扣除判定：%s → 假位移 %.2f m' % (reason, fake))
                 self.odom_guard.set_frozen(False, fake_m=fake)
-                # 解冻后先锁 S3 缓冲：写图与自动导航要等重观测复检通过
+                # 解冻后先锁 S3 缓冲：写图与自动导航要等重观测复检通过。
+                # 缓冲开始时清一次代价地图，免得旧障碍/旧位姿把车困住。
                 self.trusted.note_release()
+                self._clear_costmaps(quiet=True)
 
         if conservative:
             # 保守模式：不再自动往前开，停车并上报一次
@@ -902,24 +905,28 @@ class SlipNode(Node):
             angle += 2.0 * math.pi
         return angle
 
-    def _clear_costmaps(self):
+    def _clear_costmaps(self, quiet=False):
         """清掉局部/全局代价地图，避免旧障碍把车困在错误位置。"""
         try:
             from nav2_msgs.srv import ClearEntireCostmap
         except Exception as exc:                      # noqa: BLE001
-            self.get_logger().warn('清代价地图不可用：%s' % exc)
+            if not quiet:
+                self.get_logger().warn('清代价地图不可用：%s' % exc)
             return
         for name in ('local_costmap', 'global_costmap'):
             srv = '/%s/clear_entirely_%s' % (name, name)
             try:
                 client = self.create_client(ClearEntireCostmap, srv)
                 if not client.service_is_ready():
-                    self.get_logger().warn('%s 不在（跳过清理）' % srv)
+                    if not quiet:
+                        self.get_logger().warn('%s 不在（跳过清理）' % srv)
                     continue
                 client.call_async(ClearEntireCostmap.Request())
-                self.get_logger().warn('已请求清理 %s' % name)
+                if not quiet:
+                    self.get_logger().warn('已请求清理 %s' % name)
             except Exception as exc:                  # noqa: BLE001
-                self.get_logger().warn('清理 %s 失败：%s' % (name, exc))
+                if not quiet:
+                    self.get_logger().warn('清理 %s 失败：%s' % (name, exc))
 
     def _relocalize(self):
         """AMCL 模式下让定位重新撒粒子；slam 模式没有这个服务，跳过。"""
