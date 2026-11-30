@@ -132,7 +132,13 @@ class OdomCovarianceGuard(object):
         else:
             self._apply_offset(out)
             self._last_pose = copy.deepcopy(out.pose.pose)
-        if self._inflated or self._frozen:
+        if self._frozen:
+            # 冻结时反过来：把"钉住不放"的位姿用**小协方差**送出去。
+            # 原来这里也走 _inflate，协方差放大 100 倍后 EKF 基本无视这条
+            # 观测，于是继续按上一帧速度外推——实测冻结 2 s 就白了 0.28 m，
+            # 解冻时才弹回来，正是"还是会计算错误位姿"的来源。
+            self._pin(out)
+        elif self._inflated:
             self._inflate(out)
         self._pub.publish(out)
         self.published += 1
@@ -205,6 +211,20 @@ class OdomCovarianceGuard(object):
         self._offset = (f[0] + (t[0] - f[0]) * k, f[1] + (t[1] - f[1]) * k)
         fy, ty = self._ramp['from_yaw'], self._ramp['to_yaw']
         self._offset_yaw = _wrap(fy + _wrap(ty - fy) * k)
+
+    def _pin(self, msg):
+        """冻结期间的观测：位姿固定、速度为零、协方差取最小值（让 EKF 认）。"""
+        p = self.p
+        cov = list(msg.pose.covariance)
+        if len(cov) == 36:
+            cov[0] = cov[7] = p['min_position_var']
+            cov[35] = p['min_yaw_var']
+            msg.pose.covariance = cov
+        tcov = list(msg.twist.covariance)
+        if len(tcov) == 36:
+            tcov[0] = p['min_position_var']
+            tcov[35] = p['min_yaw_var']
+            msg.twist.covariance = tcov
 
     def _inflate(self, msg):
         p = self.p

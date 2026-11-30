@@ -176,14 +176,15 @@ class OdomGuardTest(unittest.TestCase):
         self.assertAlmostEqual(out.twist.twist.linear.x, 0.0)
         self.assertAlmostEqual(out.twist.twist.angular.z, 0.0)
 
-    def test_freeze_still_publishes_and_inflates(self):
+    def test_freeze_still_publishes_and_pins(self):
         self.node.sub.cb(_Odom(x=0.0))
         before = self.guard.published
         self.guard.set_frozen(True)
         self.node.sub.cb(_Odom(x=0.5))
         self.assertEqual(self.guard.published, before + 1)
+        # 冻结期间用最小协方差把位姿钉住（放大协方差会让 EKF 按旧速度外推）
         self.assertAlmostEqual(self.node.pub.sent[-1].pose.covariance[0],
-                               0.01 * DEFAULTS['position_factor'])
+                               DEFAULTS['min_position_var'])
 
     def test_unfreeze_resumes_forwarding(self):
         self.node.sub.cb(_Odom(x=1.0))
@@ -280,3 +281,27 @@ class OdomGuardFakeTest(unittest.TestCase):
 
     def test_partial_slip_subtracts_half(self):
         self.assertAlmostEqual(self._publish_after(2.0), 3.2, places=3)
+
+
+class OdomGuardPinTest(unittest.TestCase):
+    """冻结时必须用**小**协方差把位姿钉住，不然 EKF 会按旧速度外推。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0,
+                                                     'min_position_var': 1e-4})
+
+    def test_frozen_pins_small_covariance(self):
+        self.node.sub.cb(_Odom(x=1.0))
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_Odom(x=9.0))
+        msg = self.node.pub.sent[-1]
+        self.assertAlmostEqual(msg.pose.pose.position.x, 1.0, places=6)
+        self.assertAlmostEqual(msg.pose.covariance[0], 1e-4, places=8)
+        self.assertLess(msg.pose.covariance[0], 1e-2)
+
+    def test_not_frozen_inflates(self):
+        self.node.sub.cb(_Odom(x=1.0))
+        self.guard.set_inflated(True)
+        self.node.sub.cb(_Odom(x=1.2))
+        self.assertGreater(self.node.pub.sent[-1].pose.covariance[0], 1e-2)
