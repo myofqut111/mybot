@@ -255,3 +255,28 @@ class OdomGuardRampTest(unittest.TestCase):
         self.guard.set_frozen(False)
         self.node.sub.cb(_Odom(x=5.2))
         self.assertTrue(self.guard.recent_jump(2.0))
+
+
+class OdomGuardFakeTest(unittest.TestCase):
+    """解冻扣除量由"编码器位移 − 激光位移"决定：真滑全扣、误判不扣。"""
+
+    def _publish_after(self, fake):
+        node = _Node()
+        g = OdomCovarianceGuard(node, {'reanchor_ramp_s': 0.0})
+        node.sub.cb(_Odom(x=1.0))
+        g.set_frozen(True)
+        node.sub.cb(_Odom(x=5.0))
+        g.set_frozen(False, fake_m=fake)
+        node.sub.cb(_Odom(x=5.2))
+        return node.pub.sent[-1].pose.pose.position.x
+
+    def test_false_positive_subtracts_nothing(self):
+        # 车真走了 4 m（激光也认为走了），fake=0 → 位姿不该被扣
+        self.assertAlmostEqual(self._publish_after(0.0), 5.2, places=3)
+
+    def test_true_slip_subtracts_all(self):
+        # 轮子空转 4 m，激光没动 → fake=4.0 → 扣掉，位姿只前进 0.2
+        self.assertAlmostEqual(self._publish_after(4.0), 1.2, places=3)
+
+    def test_partial_slip_subtracts_half(self):
+        self.assertAlmostEqual(self._publish_after(2.0), 3.2, places=3)

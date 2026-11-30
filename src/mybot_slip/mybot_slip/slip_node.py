@@ -179,6 +179,12 @@ class SlipNode(Node):
         self.map_gate_pose_wait = bool(gp('map_gate_pose_wait').value)
         self._laser_tw = None      # (t, vx, wz)
         self._odom_tw = None       # (t, vx, wz)
+        # 冻结期间累计的两条路程：用来在解冻时区分"真打滑"与"误判"
+        self._odom_dist = 0.0
+        self._laser_dist = 0.0
+        self._dist_last_t = {}
+        self._frozen_prev = False
+        self._frozen_snap = None   # (odom_dist, laser_dist)
         self._laser_hist = collections.deque()
         self._odom_hist = collections.deque()
         self._laser_ok_n = 0
@@ -382,6 +388,7 @@ class SlipNode(Node):
         self._odom_tw = (t, vx, wz)
         self._odom_hist.append((t, vx, wz))
         _trim_hist(self._odom_hist, t)
+        self._odom_dist = self._add_dist('odom', t, vx)
         self.agg.add_odom(t, vx, wz)
 
     def _on_reset_request(self, request, response):
@@ -407,6 +414,26 @@ class SlipNode(Node):
         self._laser_tw = (t, vx, wz)
         self._laser_hist.append((t, vx, wz))
         _trim_hist(self._laser_hist, t)
+        self._laser_dist = self._add_dist('laser', t, vx)
+
+    def _laser_ok_recent(self, span_s=1.0):
+        """激光速度观测最近是否有效（退化的走廊里不能拿它当判官）。"""
+        if self._laser_tw is None:
+            return False
+        return (self._now() - self._laser_tw[0]) <= span_s
+
+    def _add_dist(self, which, t, vx):
+        """累计一路的"路程"（|vx|·dt），用于解冻时算"应扣多少"。"""
+        last = self._dist_last_t.get(which)
+        self._dist_last_t[which] = t
+        if last is None or t <= last:
+            return self._odom_dist if which == 'odom' else self._laser_dist
+        d = abs(float(vx)) * min(t - last, 1.0)
+        if which == 'odom':
+            self._odom_dist += d
+            return self._odom_dist
+        self._laser_dist += d
+        return self._laser_dist
 
     def _on_pose(self, msg):
         px = msg.pose.pose.position.x
@@ -759,7 +786,28 @@ class SlipNode(Node):
 
         if self.odom_guard is not None:
             self.odom_guard.set_inflated(abnormal)
-            self.odom_guard.set_frozen(severe)
+            if severe and not self._frozen_prev:
+                # 进入冻结：记下两条路程的起点（含 S1 那一窗，确认前的假位移也能追回）
+                self._frozen_snap = (self._odom_dist, self._laser_dist)
+                self._frozen_prev = True
+                self.odom_guard.set_frozen(True)
+            elif not severe and self._frozen_prev:
+                self._frozen_prev = False
+                snap = self._frozen_snap
+                self._frozen_snap = None
+                fake = None
+                if snap is not None:
+                    d_odom = max(0.0, self._odom_dist - snap[0])
+                    d_laser = max(0.0, self._laser_dist - snap[1])
+                    fake = max(0.0, d_odom - d_laser)
+                    if not self._laser_ok_recent():
+                        reason = ('没有可用的激光速度观测（未起 scan_match_odom 或已断流），'
+                                  '按保守处理扣全部')
+                    else:
+                        reason = '编码器 %.2f m − 激光 %.2f m' % (d_odom, d_laser)
+                    self.get_logger().info(
+                        '解冻扣除判定：%s → 假位移 %.2f m' % (reason, fake))
+                self.odom_guard.set_frozen(False, fake_m=fake)
 
         if conservative:
             # 保守模式：不再自动往前开，停车并上报一次

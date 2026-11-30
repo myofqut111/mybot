@@ -89,8 +89,15 @@ class OdomCovarianceGuard(object):
                self.p['position_factor'], self.p['yaw_factor']))
         return True
 
-    def set_frozen(self, want):
-        """方案 §10 严重档：冻结里程对融合位姿的更新（位姿保持、速度清零）。"""
+    def set_frozen(self, want, fake_m=None):
+        """方案 §10 严重档：冻结里程对融合位姿的更新（位姿保持、速度清零）。
+
+        `fake_m`：解冻时"应当扣掉多少米"（真打滑的距离）。
+        判据层用"编码器位移 − 激光位移"算出它，这样：
+          * 真打滑（轮子转、车没动）→ fake ≈ 编码器位移 → 照扣；
+          * 误判（车真走了）→ fake ≈ 0 → 一分不扣，不会把真实运动抹掉。
+        传 None 时退回旧行为（把冻结期间编码器的位移全扣掉）。
+        """
         want = bool(want)
         if want == self._frozen:
             return False
@@ -100,6 +107,7 @@ class OdomCovarianceGuard(object):
                 '编码器里程：冻结（保持最后一帧位姿、速度清零，TF 仍然连续），'
                 '位姿改由 IMU/激光维持')
         else:
+            self._pending_fake = fake_m
             self.node.get_logger().warn('编码器里程：解冻，恢复正常转发')
             self._reanchor_pending = True
         return True
@@ -141,6 +149,15 @@ class OdomCovarianceGuard(object):
             self._reanchor_pending = False
             to = (p.x - self._last_pose.position.x,
                   p.y - self._last_pose.position.y)
+            fake = self._pending_fake
+            self._pending_fake = None
+            if fake is not None:
+                # 只扣"确认为假位移"的那部分：真打滑时 fake≈编码器位移（全扣），
+                # 误判时 fake≈0（一分不扣），避免把真实运动当假位移抹掉。
+                span = (to[0] ** 2 + to[1] ** 2) ** 0.5
+                if span > 1e-9:
+                    scale = max(0.0, min(1.0, float(fake) / span))
+                    to = (to[0] * scale, to[1] * scale)
             delta = (to[0] - self._offset[0], to[1] - self._offset[1])
             self.last_jump_m = (delta[0] ** 2 + delta[1] ** 2) ** 0.5
             self.last_jump_at = time.monotonic()
@@ -152,8 +169,10 @@ class OdomCovarianceGuard(object):
                 self._ramp = {'from': self._offset, 'to': to,
                               't0': self.last_jump_at, 'span': ramp}
             self.node.get_logger().warn(
-                '编码器里程：解冻后重锚，扣掉打滑期间累计的 %.2f m / %.2f m（%.1f s 内渐变）'
-                % (delta[0], delta[1], max(ramp, 0.0)))
+                '编码器里程：解冻后重锚，扣掉打滑期间累计的 %.2f m / %.2f m'
+                '（判定为假位移 %.2f m；%.1f s 内渐变）'
+                % (delta[0], delta[1], -1.0 if fake is None else float(fake),
+                   max(ramp, 0.0)))
         self._step_ramp()
         p.x -= self._offset[0]
         p.y -= self._offset[1]
