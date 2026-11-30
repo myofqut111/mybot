@@ -160,6 +160,9 @@ class OdomCovarianceGuard(object):
         ryaw = _yaw(out.pose.pose.orientation)
         tx, ty, tyaw = self._realign
         self._realign = None
+        # 已经按真实位姿对齐过了，别再让"解冻重锚"在同一帧再扣一次
+        self._reanchor_pending = False
+        self._pending_fake = None
         # 约定：发布值 = 原始值 − offset，所以 offset 取"原始 − 目标"
         self._offset = (rx - tx, ry - ty)
         self._offset_yaw = _wrap(ryaw - tyaw)

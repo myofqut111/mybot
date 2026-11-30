@@ -113,6 +113,7 @@ class SlipNode(Node):
         self.declare_parameter('refit_quality_min', 0.65)
         self.declare_parameter('refit_inliers_min', 30)
         self.declare_parameter('set_pose_service', '/set_pose')
+        self.declare_parameter('fit_residual_scale', 0.05)
         self.declare_parameter('odom_guard_out', '/odom_guarded')
         self.declare_parameter('covariance_position_factor', 100.0)
         self.declare_parameter('covariance_yaw_factor', 100.0)
@@ -913,7 +914,7 @@ class SlipNode(Node):
         if pose is None:
             return False
         try:
-            fit = self.ranges_mod.fit_translation(
+            fit = ranges_mod.fit_translation(
                 self._ref_scan, self._last_scan,
                 params={'min_quality': 0.0,
                         'residual_scale_m': float(self.p('fit_residual_scale'))},
