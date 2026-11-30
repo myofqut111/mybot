@@ -180,6 +180,18 @@ class OdomCovarianceGuard(object):
         self.last_jump_at = time.monotonic()
         return True
 
+    def keep_current(self):
+        """接受"当前原始位姿"作为新基准（放弃冻结前那个可能已错的位姿）。
+
+        用在"重配准不可用、但必须解冻"的场合（人工搬过车、场景突变）：
+        位姿会跳到按里程计推算的位置，但从此与 odom 自洽；调用方必须同时
+        保持建图暂停（S3 缓冲），让这个跳变不进地图。
+        """
+        if self._last_raw is None:
+            return False
+        gx, gy, gyaw = self._map_pose(self._last_raw)
+        return self.realign_to(gx, gy, gyaw)
+
     # ---------- 每帧 ----------
 
     def _on_odom(self, msg):

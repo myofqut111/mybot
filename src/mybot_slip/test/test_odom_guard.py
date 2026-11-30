@@ -348,3 +348,24 @@ class OdomGuardRealignTest(unittest.TestCase):
         self.node.sub.cb(_Odom(x=0.7, yaw=0.0))
         after = self.node.pub.sent[-1].pose.pose.position.x
         self.assertAlmostEqual(after, -9.3, places=3)   # 只前进 0.2，不该跳
+
+
+class OdomGuardKeepCurrentTest(unittest.TestCase):
+    """复位时"接受当前位姿"：位姿跳到里程计推算值，但从此与 odom 自洽。"""
+
+    def test_keep_current_accepts_odom_pose(self):
+        node = _Node()
+        g = OdomCovarianceGuard(node, {'reanchor_ramp_s': 0.0})
+        node.sub.cb(_Odom(x=3.0, y=4.0, yaw=0.7))
+        g.set_frozen(True)
+        node.sub.cb(_Odom(x=5.0, y=4.0, yaw=0.9))     # 冻结期间空转 2 m
+        self.assertAlmostEqual(
+            node.pub.sent[-1].pose.pose.position.x, 3.0, places=3)
+        g.set_frozen(False, 0.0)                      # 不扣任何位移
+        g.keep_current()                              # 接受当前位置作新基准
+        node.sub.cb(_Odom(x=5.0, y=4.0, yaw=0.9))     # 新基准生效
+        self.assertAlmostEqual(
+            node.pub.sent[-1].pose.pose.position.x, 5.0, places=3)
+        node.sub.cb(_Odom(x=5.1, y=4.0, yaw=0.9))     # 之后的增量照常累积
+        self.assertAlmostEqual(
+            node.pub.sent[-1].pose.pose.position.x, 5.1, places=3)

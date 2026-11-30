@@ -29,6 +29,7 @@ from std_msgs.msg import String
 
 from . import criteria as criteria_mod
 from . import ranges as ranges_mod
+from . import refit as refit_mod
 from . import state as state_mod
 from . import windows as windows_mod
 from .odom_guard import _wrap as _wrap_mod
@@ -113,6 +114,8 @@ class SlipNode(Node):
         self.declare_parameter('refit_quality_min', 0.55)
         self.declare_parameter('refit_inliers_min', 30)
         self.declare_parameter('set_pose_service', '/set_pose')
+        # 重配准多初值扫描范围（rad）：陀螺积分漂移通常 <0.1，取 0.15 覆盖
+        self.declare_parameter('refit_yaw_spread', 0.15)
         # 等 EKF 应答 /set_pose 的上限；超时就自己翻锚解冻（不至于卡在冻结里）
         self.declare_parameter('set_pose_timeout_s', 0.25)
         self.declare_parameter('fit_residual_scale', 0.05)
@@ -418,10 +421,24 @@ class SlipNode(Node):
     def _on_reset_request(self, request, response):
         # 复位一律先解冻位姿：冻结是"恢复过程中的临时手段"，不是复位的一部分。
         # 之前 FAILED 时冻结不释放，人看到的就是"复位了还是冻结"，只能重启。
-        if self.odom_guard is not None:
-            self.odom_guard.set_frozen(False)
-        self.trusted.note_release()
-        self._clear_costmaps(quiet=True)
+        if self.odom_guard is not None and self.odom_guard.frozen:
+            # 人工复位前先尝试把位姿拉回真实值（可能人把车搬到别处了）。
+            # 成功：交给 _finish_realign 在 /set_pose 应答后解冻；
+            # 失败：接受当前位姿当新基准，但写图保持暂停，等重观测复检。
+            if not self._refit_pose():
+                self.odom_guard.set_frozen(False, 0.0)   # 不扣：直接接受当前位姿
+                self.odom_guard.keep_current()
+                self.trusted.note_release()
+                self._clear_costmaps(quiet=True)
+                self._relocalize()
+                self.get_logger().warn(
+                    '复位重配准不可用：接受当前位姿作新基准，'
+                    '写图保持暂停直到重观测复检通过')
+        else:
+            if self.odom_guard is not None:
+                self.odom_guard.set_frozen(False)
+            self.trusted.note_release()
+            self._clear_costmaps(quiet=True)
         self._freeze_since = None
         self._freeze_timeout_warned = False
         ok = self.machine.request_reset(time.monotonic())
@@ -956,11 +973,13 @@ class SlipNode(Node):
         if pose is None:
             return False
         try:
-            fit = ranges_mod.fit_translation(
+            # 多初值择优：大角度转向/长距离后退后，单初值 ICP 容易落进局部极小
+            fit, used_yaw = refit_mod.best_fit(
                 self._ref_scan, self._last_scan,
+                yaw0=float(self._ref_yaw_int),
                 params={'min_quality': 0.0,
                         'residual_scale_m': float(self.p('fit_residual_scale'))},
-                init=(0.0, 0.0, float(self._ref_yaw_int)))
+                spread=float(self.p('refit_yaw_spread')))
         except Exception as exc:  # noqa: BLE001
             self.get_logger().warn('解冻重配准异常：%s' % exc)
             return False
