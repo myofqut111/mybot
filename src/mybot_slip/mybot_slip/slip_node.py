@@ -106,6 +106,7 @@ class SlipNode(Node):
         # 方案 §4：打滑期间放大编码器里程协方差（SLAM/TF 不中断）
         self.declare_parameter('covariance_guard', True)
         self.declare_parameter('freeze_max_s', 15.0)   # 冻结最长时长，超过就放开
+        self.declare_parameter('freeze_holdoff_s', 5.0)  # 强制放开后的冷静期，避免立刻又冻
         self.declare_parameter('odom_guard_out', '/odom_guarded')
         self.declare_parameter('covariance_position_factor', 100.0)
         self.declare_parameter('covariance_yaw_factor', 100.0)
@@ -327,6 +328,7 @@ class SlipNode(Node):
         self._guard_warned = False
         self._freeze_since = None
         self._freeze_timeout_warned = False
+        self._freeze_holdoff_until = 0.0
 
         # 20 Hz 轮询：窗口是 0.3 s，20 Hz 足够不丢边界
         self.create_timer(0.05, self._tick)
@@ -789,7 +791,12 @@ class SlipNode(Node):
         # "扣多少由编码器位移−激光位移判定"，所以冻结可以重新覆盖 FAILED：
         # 真打滑照扣，车真走了则不扣（fake≈0）。
         # 仍有 freeze_max_s 兜底，不会无限冻。
-        severe = (trusted != 'S0') or conservative
+        # 注意 S3 有两种：定位受限（该冻）与"解冻缓冲"（不该冻）。
+        # 缓冲期就是让 odom 重新流动、让 EKF 跟上；如果缓冲也触发冻结，
+        # 会形成 "解冻→S3→又冻→放→S3→…" 的反复横跳。
+        _holding = bool(getattr(self.trusted, 'holding', False))
+        in_buffer = _holding and trusted == 'S3'
+        severe = (((trusted != 'S0') and not in_buffer) or conservative)
         if severe:
             if self._freeze_since is None:
                 self._freeze_since = now
@@ -801,9 +808,13 @@ class SlipNode(Node):
                         % (now - self._freeze_since))
                 severe = False
                 self._freeze_since = now
+                # 放开后先冷静一会儿，别下一秒又冻回去（那是另一种横跳）
+                self._freeze_holdoff_until = now + float(self.p('freeze_holdoff_s'))
         else:
             self._freeze_since = None
             self._freeze_timeout_warned = False
+        if severe and now < getattr(self, '_freeze_holdoff_until', 0.0):
+            severe = False
 
         if self.odom_guard is not None:
             self.odom_guard.set_inflated(abnormal)
