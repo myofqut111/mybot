@@ -3,9 +3,10 @@
 不起 ROS：给一个只实现 create_publisher/create_subscription/get_logger
 的假节点就够了，这里验证的是协方差算术，不是 rclpy。
 """
+import math
 import unittest
 
-from mybot_slip.odom_guard import DEFAULTS, OdomCovarianceGuard
+from mybot_slip.odom_guard import DEFAULTS, OdomCovarianceGuard, _yaw
 
 
 class _Logger(object):
@@ -197,23 +198,23 @@ class OdomGuardTest(unittest.TestCase):
         self.assertAlmostEqual(self.guard.frozen_frames, 1)
 
     def test_unfreeze_reanchors_without_jump(self):
-        """解冻那一帧正好接在冻结位姿上（1.0），不能跳到 5.2。"""
+        """解冻时把冻结期间的编码器位移扣掉：5.2 只应换算到 1.2。"""
         self.node.sub.cb(_Odom(x=1.0))
         self.guard.set_frozen(True)
         self.node.sub.cb(_Odom(x=5.0))
         self.guard.set_frozen(False)
         self.node.sub.cb(_Odom(x=5.2))
         out = self.node.pub.sent[-1]
-        self.assertAlmostEqual(out.pose.pose.position.x, 1.0)
+        self.assertAlmostEqual(out.pose.pose.position.x, 1.2, places=3)
 
     def test_reanchor_offset_persists(self):
         self.node.sub.cb(_Odom(x=1.0))
         self.guard.set_frozen(True)
         self.node.sub.cb(_Odom(x=5.0))
         self.guard.set_frozen(False)
-        self.node.sub.cb(_Odom(x=5.2))     # 重锚：偏移 4.2
-        self.node.sub.cb(_Odom(x=6.0))     # 增量照常：1.0 + 0.8
-        self.assertAlmostEqual(self.node.pub.sent[-1].pose.pose.position.x, 1.8)
+        self.node.sub.cb(_Odom(x=5.2))
+        self.node.sub.cb(_Odom(x=6.0))     # 之后增量照常：1.2 + 0.8
+        self.assertAlmostEqual(self.node.pub.sent[-1].pose.pose.position.x, 2.0)
 
     def test_set_frozen_reports_only_on_change(self):
         self.assertTrue(self.guard.set_frozen(True))
@@ -226,34 +227,26 @@ if __name__ == '__main__':
 
 
 class OdomGuardRampTest(unittest.TestCase):
-    """解冻重锚不再一帧跳到位：0.05 s 渐变，期间位姿应连续靠近目标。"""
+    """重锚只扣"冻结期间"的量：解冻后第一帧的偏差不应超过冻结期间的真实运动。"""
 
     def setUp(self):
         self.node = _Node()
         self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.05})
 
-    def test_ramp_is_gradual(self):
-        import time as _t
+    def test_reanchor_keeps_real_motion_only(self):
         self.node.sub.cb(_Odom(x=1.0))
         self.guard.set_frozen(True)
         self.node.sub.cb(_Odom(x=5.0))
-        self.guard.set_frozen(False)
+        self.guard.set_frozen(False, fake_m=3.9)   # 4.0 里只有 0.1 是真的
         self.node.sub.cb(_Odom(x=5.2))
-        first = self.node.pub.sent[-1].pose.pose.position.x
-        # 第一帧只走完一小段，不该直接到 1.0
-        self.assertGreater(first, 3.0)
-        self.assertTrue(self.guard.ramping)
-        _t.sleep(0.08)
-        self.node.sub.cb(_Odom(x=5.25))
-        last = self.node.pub.sent[-1].pose.pose.position.x
-        self.assertFalse(self.guard.ramping)
-        self.assertAlmostEqual(last, 1.05, places=2)
+        self.assertAlmostEqual(self.node.pub.sent[-1].pose.pose.position.x,
+                               1.3, places=3)
 
     def test_recent_jump_window(self):
         self.node.sub.cb(_Odom(x=1.0))
         self.guard.set_frozen(True)
         self.node.sub.cb(_Odom(x=5.0))
-        self.guard.set_frozen(False)
+        self.guard.set_frozen(False, fake_m=4.0)
         self.node.sub.cb(_Odom(x=5.2))
         self.assertTrue(self.guard.recent_jump(2.0))
 
@@ -308,7 +301,7 @@ class OdomGuardPinTest(unittest.TestCase):
 
 
 class OdomGuardRealignTest(unittest.TestCase):
-    """解冻重配准后的基准对齐：下一帧起 /odom_guarded 就等于给定的真实位姿。"""
+    """重配准后的基准是二维刚体变换：位置、航向、速度必须用同一个旋转。"""
 
     def setUp(self):
         self.node = _Node()
@@ -317,11 +310,41 @@ class OdomGuardRealignTest(unittest.TestCase):
     def test_realign_offsets_next_frame(self):
         self.node.sub.cb(_Odom(x=-3.0, yaw=0.0))
         self.guard.realign_to(-2.5, 1.0, 0.2)
-        self.node.sub.cb(_Odom(x=-3.2, yaw=0.0))
+        # 同一个原始位姿 → 正好落在目标上
+        self.node.sub.cb(_Odom(x=-3.0, yaw=0.0))
         out = self.node.pub.sent[-1]
         self.assertAlmostEqual(out.pose.pose.position.x, -2.5, places=4)
         self.assertAlmostEqual(out.pose.pose.position.y, 1.0, places=4)
-        # 之后的帧保持同样的偏移
-        self.node.sub.cb(_Odom(x=-3.4, yaw=0.0))
-        out2 = self.node.pub.sent[-1]
-        self.assertAlmostEqual(out2.pose.pose.position.x, -2.7, places=4)
+        self.assertAlmostEqual(_yaw(out.pose.pose.orientation), 0.2, places=4)
+
+    def test_realign_rotates_subsequent_motion(self):
+        """改了航向之后，原始 +x 的位移要沿新航向走，而不是继续沿旧方向。"""
+        self.node.sub.cb(_Odom(x=0.0, yaw=0.0))
+        self.guard.realign_to(0.0, 0.0, 0.5)      # 位姿置零、航向 +0.5
+        self.node.sub.cb(_Odom(x=0.2, yaw=0.0))   # 原始再走 0.2 m
+        out = self.node.pub.sent[-1]
+        # 发布航向 = 原始 − yaw_anchor（yaw_anchor = −0.5），位移按同一旋转
+        self.assertAlmostEqual(out.pose.pose.position.x, 0.2 * math.cos(0.5), places=4)
+        self.assertAlmostEqual(out.pose.pose.position.y, 0.2 * math.sin(0.5), places=4)
+
+    def test_realign_rotates_twist(self):
+        self.node.sub.cb(_Odom(x=0.0, yaw=0.0))
+        self.guard.realign_to(0.0, 0.0, 1.0)
+        self.node.sub.cb(_Odom(x=0.1, vx=0.2, yaw=0.0))
+        out = self.node.pub.sent[-1]
+        self.assertAlmostEqual(out.twist.twist.linear.y,
+                               0.2 * math.sin(1.0), places=4)
+
+    def test_history_offset_not_wiped_by_false_positive(self):
+        """误判打滑（fake=0）时不能把之前累计的偏移清零，否则会前跳一大截。"""
+        self.node.sub.cb(_Odom(x=0.0, yaw=0.0))
+        self.guard.realign_to(-10.0, 0.0, 0.0)     # 造一个 10 m 的历史偏移
+        self.node.sub.cb(_Odom(x=0.5, yaw=0.0))
+        before = self.node.pub.sent[-1].pose.pose.position.x
+        self.assertAlmostEqual(before, -9.5, places=3)
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_Odom(x=0.6, yaw=0.0))
+        self.guard.set_frozen(False, fake_m=0.0)   # 误判：一分不扣
+        self.node.sub.cb(_Odom(x=0.7, yaw=0.0))
+        after = self.node.pub.sent[-1].pose.pose.position.x
+        self.assertAlmostEqual(after, -9.3, places=3)   # 只前进 0.2，不该跳

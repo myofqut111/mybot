@@ -38,12 +38,17 @@ def generate_launch_description():
         output='both')
 
     # 2) EKF：融合 /odom + /imu，发 /odometry/filtered 和 odom -> base_link TF
+    #    `ekf_odom_topic` 默认 /odom（保持旧行为）；用 with_slip 那套时传
+    #    /odom_guarded，才能让协方差降权与冻结生效——原来这里直连 /odom，
+    #    整个防护是空转的。
+    ekf_odom_topic = LaunchConfiguration('ekf_odom_topic')
     ekf_node = Node(
         package='robot_localization',
         executable='ekf_node',
         name='ekf_filter_node',
         output='both',
-        parameters=[os.path.join(nav_share, 'config', 'ekf.yaml')])
+        parameters=[os.path.join(nav_share, 'config', 'ekf.yaml'),
+                    {'odom0': ekf_odom_topic}])
 
     # 3) slam_toolbox 在线异步建图：发 map -> odom TF 和 /map
     #    自定义配置钉死 base_frame=base_link，并加强回环/更信激光
@@ -74,6 +79,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'rviz_config', default_value=os.path.join(
                 nav_share, 'config', 'rviz_jetson.rviz')),
+        DeclareLaunchArgument(
+            'ekf_odom_topic', default_value='/odom',
+            description='EKF 的 odom0 输入；接 slip 守卫时传 /odom_guarded'),
         robot_state_publisher,
         ekf_node,
         slam_node,
