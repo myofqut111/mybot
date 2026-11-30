@@ -167,6 +167,8 @@ class SlipNode(Node):
             'suspect_yaw_cap': float(gp('suspect_yaw_cap').value),
         })
         self._map_allowed = True
+        self._map_pause_reason = ''
+        self._last_tick = None
         # 激光-轮速一致性门控（方案 §6）：等不到激光观测时不因它暂停，保持原行为
         self.map_gate_use_laser = bool(gp('map_gate_use_laser').value)
         self.map_gate_conflict_v = float(gp('map_gate_conflict_v').value)
@@ -193,10 +195,13 @@ class SlipNode(Node):
             's4_safe_stops': 0,
             'nav_blocked_s': 0.0,
             'map_frames_dropped': 0,   # 因不可信而被挡在建图之外的帧
-            # 方案 §6：激光-轮速一致性门控的统计
+            # 方案 §6：激光-轮速一致性门控的统计（v2 起只诊断，不再参与门控）
             'laser_pauses': 0,
             'laser_resumes': 0,
             'laser_conflict_windows': 0,
+            # v2 §1 两个验收指标
+            'normal_pause_s': 0.0,     # 正常段被误停的时长（应接近 0）
+            'abnormal_open_s': 0.0,    # 异常段还在写图的时长（应接近 0）
         }
         self._last_nav_blocked_at = None
         self._last_trusted = 'S0'
@@ -624,10 +629,26 @@ class SlipNode(Node):
             # 重锚渐变期间（以及刚跳完的 1 s 内）位姿本身在动，这时的帧写进地图就是拖尾
             reanchor_ok = not (self.odom_guard.ramping
                                or self.odom_guard.recent_jump(1.0))
-            self._map_allowed = (tstate in self.trusted_mod.MAP_ALLOWED
-                                 and not self._laser_paused
-                                 and pose_ok
-                                 and reanchor_ok)
+            # v2 §1：写不写图只看 L2 的可信状态，门控里不再拿轮速和激光做比较
+            # （激光一致性只作为诊断计数保留，见 _update_laser_gate）。
+            self._map_allowed = bool(self.trusted.map_allowed and pose_ok and reanchor_ok)
+            if not self._map_allowed:
+                if not pose_ok:
+                    self._map_pause_reason = '等第一帧融合位姿'
+                elif not reanchor_ok:
+                    self._map_pause_reason = '解冻重锚渐变中'
+                else:
+                    self._map_pause_reason = self.trusted.map_pause_reason
+            else:
+                self._map_pause_reason = ''
+            # 两个验收指标：正常段被误停、异常段没停
+            prev = self._last_tick or now
+            print_dt = max(0.0, min(now - prev, 1.0))
+            if tstate == self.trusted_mod.S0 and not self._map_allowed:
+                self.metrics['normal_pause_s'] += print_dt
+            if tstate != self.trusted_mod.S0 and self._map_allowed:
+                self.metrics['abnormal_open_s'] += print_dt
+            self._last_tick = now
 
             # §5.2：要动之前先过准入；不过就停车上报，不再试第二次
             kind = action.get('action')
@@ -1106,6 +1127,7 @@ class SlipNode(Node):
             'trusted_reason': self.trusted.reason,
             'nav_allowed': self.trusted.nav_allowed,
             'map_allowed': self._map_allowed,
+            'map_pause_reason': self._map_pause_reason,
             # 冻结要真生效，前提是 EKF 的 odom0 接在 /odom_guarded 上；
             # 订阅者为 0 时这里为 0，等于"保护没接上"，别再信"已冻结"。
             'guard_subs': (self.odom_guard.subscriber_count()
@@ -1150,6 +1172,11 @@ class SlipNode(Node):
                 's4_safe_stops': self.metrics['s4_safe_stops'],
                 'nav_blocked_s': round(self.metrics['nav_blocked_s'], 1),
                 'map_frames_dropped': self.metrics['map_frames_dropped'],
+                'laser_pauses': self.metrics['laser_pauses'],
+                'laser_resumes': self.metrics['laser_resumes'],
+                'laser_conflict_windows': self.metrics['laser_conflict_windows'],
+                'normal_pause_s': round(self.metrics['normal_pause_s'], 1),
+                'abnormal_open_s': round(self.metrics['abnormal_open_s'], 1),
             },
         }
         msg = String()

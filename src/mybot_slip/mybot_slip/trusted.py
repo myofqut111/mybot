@@ -129,6 +129,23 @@ class TrustedState(object):
         return self.state in MAP_ALLOWED
 
     @property
+    def map_pause_reason(self):
+        """为什么现在不该写图（空串=可以写）。
+
+        v2 §1 的"结构上真正要改的一件事"：门控只消费这一层，不要在门控里
+        再拿轮速和激光做比较——那是判据层的事，门控只认状态。
+        """
+        if self.state == S3:
+            return '定位受限'
+        if self.state == S4:
+            return '不可判定（缺独立观测或多源冲突）'
+        if self.state == S2:
+            return '确认打滑，位姿已冻结'
+        if self.state == S1:
+            return '候选异常（疑似打滑），等确认'
+        return ''
+
+    @property
     def nav_allowed(self):
         return self.state in NAV_ALLOWED
 

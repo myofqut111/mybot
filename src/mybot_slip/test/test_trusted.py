@@ -120,3 +120,37 @@ class AdmissionTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MapPauseReasonTest(unittest.TestCase):
+    """v2 §1：门控只看可信状态，每个状态都要给出"为什么停写图"。"""
+
+    def setUp(self):
+        self.t = T.TrustedState()
+
+    def _go(self, verdict, **kw):
+        self.t.update(verdict, **kw)
+
+    def test_s0_no_reason(self):
+        self._go({'slip': False, 'type': None})
+        self.assertEqual(self.t.state, T.S0)
+        self.assertEqual(self.t.map_pause_reason, '')
+        self.assertTrue(self.t.map_allowed)
+
+    def test_s1_blocks_mapping(self):
+        self._go({'slip': True, 'type': 'LINEAR_SLIP', 'ratios': {'linear': 0.9}})
+        self.assertEqual(self.t.state, T.S1)
+        self.assertFalse(self.t.map_allowed)
+        self.assertIn('候选异常', self.t.map_pause_reason)
+
+    def test_s2_reason_mentions_frozen(self):
+        self._go({'slip': True, 'type': 'LINEAR_SLIP', 'ratios': {'linear': 0.9}},
+                 confirmed=True)
+        self.assertEqual(self.t.state, T.S2)
+        self.assertIn('冻结', self.t.map_pause_reason)
+
+    def test_s4_reason(self):
+        for _ in range(int(T.DEFAULTS['conflict_windows_s4'])):
+            self._go({'slip': True, 'type': 'SENSOR_CONFLICT'})
+        self.assertEqual(self.t.state, T.S4)
+        self.assertIn('不可判定', self.t.map_pause_reason)

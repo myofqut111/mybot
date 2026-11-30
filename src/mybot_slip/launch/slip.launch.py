@@ -47,6 +47,9 @@ def _nodes(context):
                 'recovery_enabled': recovery,
                 'alternate_after_fail': alternate,
                 'pause_slam_on_slip': pause_map,
+                # 判据要看的"指令"话题：默认 /cmd_vel；没有仲裁（with_mux:=false）
+                # 而导航又是发到 /cmd_vel_nav 时，必须一起传进来，否则指令覆盖率恒 0
+                'cmd_topic': cmd,
                 # 《补充说明》§3：建图门控（/scan → /scan_safe）
                 'map_gate': map_gate,
                 'map_scan_topic': map_scan,
