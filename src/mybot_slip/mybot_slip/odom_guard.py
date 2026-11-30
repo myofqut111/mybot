@@ -38,6 +38,7 @@ class OdomCovarianceGuard(object):
         self._frozen = False
         self._last_pose = None
         self._offset = (0.0, 0.0)
+        self._offset_yaw = 0.0
         self._reanchor_pending = False
         self._ramp = None
         self.last_jump_m = 0.0
@@ -159,23 +160,37 @@ class OdomCovarianceGuard(object):
                     scale = max(0.0, min(1.0, float(fake) / span))
                     to = (to[0] * scale, to[1] * scale)
             delta = (to[0] - self._offset[0], to[1] - self._offset[1])
+            # 航向也要对齐：恢复动作里原地转过身，只补平移会在解冻瞬间留一个
+            # 航向台阶，下一帧扫描就贴歪（"两张图"就是这么来的）。
+            to_yaw = _wrap(_yaw(out.pose.pose.orientation)
+                           - _yaw(self._last_pose.orientation))
+            if fake is not None and span_of(to) > 1e-9:
+                span = span_of(to)
+                to_yaw *= max(0.0, min(1.0, float(fake) / span))
+            delta_yaw = _wrap(to_yaw - self._offset_yaw)
             self.last_jump_m = (delta[0] ** 2 + delta[1] ** 2) ** 0.5
             self.last_jump_at = time.monotonic()
             ramp = float(self.p.get('reanchor_ramp_s') or 0.0)
             if ramp <= 0.0:
                 self._offset = to
+                self._offset_yaw = to_yaw
                 self._ramp = None
             else:
                 self._ramp = {'from': self._offset, 'to': to,
+                              'from_yaw': self._offset_yaw, 'to_yaw': to_yaw,
                               't0': self.last_jump_at, 'span': ramp}
             self.node.get_logger().warn(
-                '编码器里程：解冻后重锚，扣掉打滑期间累计的 %.2f m / %.2f m'
+                '编码器里程：解冻后重锚，扣掉打滑期间累计的 %.2f m / %.2f m / %.3f rad'
                 '（判定为假位移 %.2f m；%.1f s 内渐变）'
-                % (delta[0], delta[1], -1.0 if fake is None else float(fake),
+                % (delta[0], delta[1], delta_yaw,
+                   -1.0 if fake is None else float(fake),
                    max(ramp, 0.0)))
         self._step_ramp()
         p.x -= self._offset[0]
         p.y -= self._offset[1]
+        if abs(self._offset_yaw) > 1e-9:
+            _set_yaw(out.pose.pose.orientation,
+                     _wrap(_yaw(out.pose.pose.orientation) - self._offset_yaw))
 
     def _step_ramp(self):
         if self._ramp is None:
@@ -183,10 +198,13 @@ class OdomCovarianceGuard(object):
         k = (time.monotonic() - self._ramp['t0']) / max(self._ramp['span'], 1e-3)
         if k >= 1.0:
             self._offset = self._ramp['to']
+            self._offset_yaw = self._ramp['to_yaw']
             self._ramp = None
             return
         f, t = self._ramp['from'], self._ramp['to']
         self._offset = (f[0] + (t[0] - f[0]) * k, f[1] + (t[1] - f[1]) * k)
+        fy, ty = self._ramp['from_yaw'], self._ramp['to_yaw']
+        self._offset_yaw = _wrap(fy + _wrap(ty - fy) * k)
 
     def _inflate(self, msg):
         p = self.p
@@ -205,3 +223,32 @@ class OdomCovarianceGuard(object):
             tcov[0] = vvar
             tcov[35] = wvar
             msg.twist.covariance = tcov
+
+
+def _wrap(a):
+    """把角度折到 (-pi, pi]。"""
+    import math
+    a = math.fmod(a + math.pi, 2.0 * math.pi)
+    if a < 0:
+        a += 2.0 * math.pi
+    return a - math.pi
+
+
+def _yaw(q):
+    """四元数取偏航角（只处理平面运动）。"""
+    import math
+    x, y, z, w = q.x, q.y, q.z, q.w
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def _set_yaw(q, yaw):
+    """只改偏航角，其余分量清零（里程计是平面位姿）。"""
+    import math
+    q.x = 0.0
+    q.y = 0.0
+    q.z = math.sin(yaw / 2.0)
+    q.w = math.cos(yaw / 2.0)
+
+
+def span_of(v):
+    return (v[0] ** 2 + v[1] ** 2) ** 0.5

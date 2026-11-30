@@ -154,3 +154,41 @@ class MapPauseReasonTest(unittest.TestCase):
             self._go({'slip': True, 'type': 'SENSOR_CONFLICT'})
         self.assertEqual(self.t.state, T.S4)
         self.assertIn('不可判定', self.t.map_pause_reason)
+
+
+class HoldAfterReleaseTest(unittest.TestCase):
+    """解冻后先锁 S3，攒够干净窗才回 S0（《补充说明》§7/§8）。"""
+
+    def setUp(self):
+        from mybot_slip import trusted
+        self.m = trusted.TrustedState({'hold_clean_windows': 2})
+        self.clean = {'slip': False, 'type': None}
+
+    def test_release_holds_s3(self):
+        self.m.note_release()
+        st, why = self.m.update(self.clean, pose_ok=True)
+        self.assertEqual(st, 'S3')
+        self.assertIn('解冻缓冲', why)
+        self.assertFalse(self.m.map_allowed)
+
+    def test_two_clean_windows_release(self):
+        self.m.note_release()
+        self.m.update(self.clean, pose_ok=True)
+        st, why = self.m.update(self.clean, pose_ok=True)
+        self.assertEqual(st, 'S0')
+        self.assertIn('复检通过', why)
+        self.assertTrue(self.m.map_allowed)
+
+    def test_bad_pose_restarts_count(self):
+        self.m.note_release()
+        self.m.update(self.clean, pose_ok=True)
+        st, _ = self.m.update(self.clean, pose_ok=False)
+        self.assertEqual(st, 'S3')
+        st, _ = self.m.update(self.clean, pose_ok=True)
+        self.assertEqual(st, 'S3')      # 计数被重置，还要再攒够 2 窗
+
+    def test_slip_during_hold_stays_abnormal(self):
+        self.m.note_release()
+        bad = {'slip': True, 'type': 'LINEAR_SLIP'}
+        st, _ = self.m.update(bad, pose_ok=True)
+        self.assertIn(st, ('S1', 'S2'))

@@ -40,6 +40,10 @@ DEFAULTS = {
     # 恢复后位姿跳变阈值（与方案 §12 一致）
     'pose_jump_m': 0.15,
     'pose_jump_rad': 0.20,
+    # 解冻后先锁 S3 缓冲：odom 恢复转发（免得 EKF 饿死），但不写图、不许自动
+    # 导航，直到连续这么多个"干净且位姿可靠"的窗口才回 S0（《补充说明》§7/§8）
+    'hold_after_release': True,
+    'hold_clean_windows': 2,
 }
 
 
@@ -55,8 +59,21 @@ class TrustedState(object):
         self._conflict = 0
         self._reloc_pending = False
         self._pose_jump = 0.0
+        self._holding = False
+        self._hold_clean = 0
+
+    @property
+    def holding(self):
+        """是否处于"解冻后缓冲"（S3，等重观测复检）。"""
+        return self._holding
 
     # ---- 外部事件 -------------------------------------------------
+    def note_release(self):
+        """解冻（恢复完成 / FAILED 释放 / 超时 / 人工复位）：先锁 S3 缓冲。"""
+        if not bool(self.p.get('hold_after_release', True)):
+            return
+        self._holding = True
+        self._hold_clean = 0
     def note_pose_jump(self, dist):
         """恢复后位姿跳变超限：进入 S3，直到重定位完成。"""
         if dist >= float(self.p['pose_jump_m']):
@@ -72,10 +89,26 @@ class TrustedState(object):
 
     # ---- 每窗更新 -------------------------------------------------
     def update(self, verdict, *, machine_state='normal', confirmed=False,
-               scan_ok=True, imu_ok=True, known_reason=''):
+               scan_ok=True, imu_ok=True, known_reason='', pose_ok=True):
         """返回 (state, reason)。"""
         vtype = (verdict or {}).get('type')
         slip = bool((verdict or {}).get('slip'))
+
+        # 解冻缓冲优先判定：odom 已恢复转发，但不许写图/自动导航，先攒够
+        # "干净且位姿可靠"的窗口（要放在滞回之前，否则 S3 滞回会把计数挡住）
+        if (self._holding and not slip and machine_state == 'normal'
+                and not confirmed and vtype != 'SENSOR_CONFLICT'):
+            if not pose_ok or not scan_ok:
+                self._hold_clean = 0
+                return self._enter(S3, '解冻缓冲：位姿观测不可靠，继续等重观测')
+            self._hold_clean += 1
+            need = max(1, int(self.p['hold_clean_windows']))
+            if self._hold_clean < need:
+                return self._enter(
+                    S3, '解冻缓冲：重观测复检 %d/%d 窗' % (self._hold_clean, need))
+            self._holding = False
+            self.note_relocalized()
+            return self._enter(S0, '解冻后复检通过')
 
         if vtype == 'SENSOR_CONFLICT':
             self._conflict += 1
@@ -111,6 +144,20 @@ class TrustedState(object):
             if self._clean < int(self.p['clean_windows_exit']):
                 return self.state, '滞回中（%d/%d 干净窗）' % (
                     self._clean, int(self.p['clean_windows_exit']))
+        if self._holding:
+            # 解冻缓冲：odom 已经恢复转发（EKF 不会饿死），但不许写图、不许自动
+            # 导航，先攒够"干净且位姿可靠"的窗口，确认位姿没台阶再放行。
+            if not pose_ok or not scan_ok:
+                self._hold_clean = 0
+                return self._enter(S3, '解冻缓冲：位姿观测不可靠，继续等重观测')
+            self._hold_clean += 1
+            need = max(1, int(self.p['hold_clean_windows']))
+            if self._hold_clean < need:
+                return self._enter(
+                    S3, '解冻缓冲：重观测复检 %d/%d 窗' % (self._hold_clean, need))
+            self._holding = False
+            self.note_relocalized()
+            return self._enter(S0, '解冻后复检通过')
         return self._enter(S0, '各来源一致')
 
     # ---- 便捷查询 -------------------------------------------------

@@ -396,6 +396,7 @@ class SlipNode(Node):
         # 之前 FAILED 时冻结不释放，人看到的就是"复位了还是冻结"，只能重启。
         if self.odom_guard is not None:
             self.odom_guard.set_frozen(False)
+        self.trusted.note_release()
         self._freeze_since = None
         self._freeze_timeout_warned = False
         ok = self.machine.request_reset(time.monotonic())
@@ -642,7 +643,9 @@ class SlipNode(Node):
                 confirmed=confirmed_now,
                 scan_ok=self._scan_fresh(now),
                 imu_ok=not win.get('imu_stale'),
-                known_reason=action.get('reason', ''))
+                known_reason=action.get('reason', ''),
+                # "位姿可靠"：这个窗算出来了、配准收敛、并且不是疑似/确认异常
+                pose_ok=bool(win.get('valid')) and not verdict.get('slip'))
             if tstate in (self.trusted_mod.S1, self.trusted_mod.S3) and verdict.get('slip'):
                 # §9「确认前定位污染量」：疑似窗里被当成位移的编码器距离
                 self.metrics['pose_pollution_m'] += float(win.get('denc') or 0.0)
@@ -809,6 +812,8 @@ class SlipNode(Node):
                     self.get_logger().info(
                         '解冻扣除判定：%s → 假位移 %.2f m' % (reason, fake))
                 self.odom_guard.set_frozen(False, fake_m=fake)
+                # 解冻后先锁 S3 缓冲：写图与自动导航要等重观测复检通过
+                self.trusted.note_release()
 
         if conservative:
             # 保守模式：不再自动往前开，停车并上报一次
