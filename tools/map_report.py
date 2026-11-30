@@ -66,8 +66,11 @@ def main():
     last_filt = None
     odom_dist = 0.0
     jumps = []
-    div = []                      # |filtered - odom| 的逐步分歧
+    div = []                      # |filtered - guarded|（无 guarded 时退回 /odom）
+    offset = []                   # |guarded - odom|：重锚带来的恒定偏移
+    guard_seen = False
     filt_x = filt_y = odom_x = odom_y = 0.0
+    guard_x = guard_y = None
     grid = None
     occ = idle = unk = 0
     iso = 0.0
@@ -95,6 +98,17 @@ def main():
                 odom_dist += math.hypot(p.x - last_odom[0], p.y - last_odom[1])
             last_odom = (p.x, p.y)
 
+        elif topic == '/odom_guarded':
+            # 重锚以后 guarded 相对 odom 会有一个恒定偏移，这是设计（打滑期间的
+            # 假位移被扣掉了）。所以"位姿准不准"要拿 filtered 和 guarded 比，
+            # 拿 filtered 比 /odom 会把这段设计上的偏移算成误差。
+            m = deserialize_message(data, get_message(types[topic]))
+            p = m.pose.pose.position
+            guard_x, guard_y = p.x, p.y
+            guard_seen = True
+            if odom_x is not None:
+                offset.append(math.hypot(p.x - odom_x, p.y - odom_y))
+
         elif topic == '/odometry/filtered':
             m = deserialize_message(data, get_message(types[topic]))
             p = m.pose.pose.position
@@ -102,7 +116,10 @@ def main():
                 d = math.hypot(p.x - last_filt[0], p.y - last_filt[1])
                 if d > JUMP_M:
                     jumps.append((rel, d))
-                div.append((rel, math.hypot(p.x - odom_x, p.y - odom_y)))
+                ref_x = guard_x if guard_seen else odom_x
+                ref_y = guard_y if guard_seen else odom_y
+                if ref_x is not None:
+                    div.append((rel, math.hypot(p.x - ref_x, p.y - ref_y)))
             else:
                 filt_x, filt_y = p.x, p.y
             last_filt = (p.x, p.y)
@@ -175,10 +192,18 @@ def main():
         print('    %7.1f s  %.3f m' % (rel, d))
     if div:
         ds = sorted(x[1] for x in div)
-        print('  odom 与 filtered 的逐步分歧：中位 %.3f m，95%% %.3f m，最大 %.3f m'
-              % (ds[len(ds)//2], ds[int(len(ds)*0.95)], ds[-1]))
+        ref = '/odom_guarded' if guard_seen else '/odom'
+        print('  filtered 与 %s 的逐步分歧：中位 %.3f m，95%% %.3f m，最大 %.3f m'
+              % (ref, ds[len(ds)//2], ds[int(len(ds)*0.95)], ds[-1]))
         bad = [x for x in div if x[1] > 0.10]
         print('    分歧 > 0.10 m 的帧：%d（%.1f%%）' % (len(bad), 100.0*len(bad)/len(div)))
+        if bad:
+            print('    分歧最大的几帧：%s'
+                  % ', '.join('%.0fs %.2fm' % (t, v) for t, v in sorted(div, key=lambda x: -x[1])[:5]))
+    if offset:
+        os_ = sorted(offset)
+        print('  重锚偏移 |guarded - odom|：中位 %.3f m，最大 %.3f m（设计如此，不是误差）'
+              % (os_[len(os_)//2], os_[-1]))
 
     # ---------- 3 建图 ----------
     print('=' * 62)

@@ -621,9 +621,13 @@ class SlipNode(Node):
                 self._last_trusted = tstate
             self._update_laser_gate(now)
             pose_ok = self._pose_seen or not self.map_gate_pose_wait
+            # 重锚渐变期间（以及刚跳完的 1 s 内）位姿本身在动，这时的帧写进地图就是拖尾
+            reanchor_ok = not (self.odom_guard.ramping
+                               or self.odom_guard.recent_jump(1.0))
             self._map_allowed = (tstate in self.trusted_mod.MAP_ALLOWED
                                  and not self._laser_paused
-                                 and pose_ok)
+                                 and pose_ok
+                                 and reanchor_ok)
 
             # §5.2：要动之前先过准入；不过就停车上报，不再试第二次
             kind = action.get('action')

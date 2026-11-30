@@ -101,7 +101,8 @@ class _Odom(object):
 class OdomGuardTest(unittest.TestCase):
     def setUp(self):
         self.node = _Node()
-        self.guard = OdomCovarianceGuard(self.node)
+        # 默认 0.5 s 渐变；这一组用例验证的是"最终扣掉多少"，用 0 让它立刻生效
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
 
     def test_passthrough_when_normal(self):
         msg = _Odom()
@@ -221,3 +222,36 @@ class OdomGuardTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OdomGuardRampTest(unittest.TestCase):
+    """解冻重锚不再一帧跳到位：0.05 s 渐变，期间位姿应连续靠近目标。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.05})
+
+    def test_ramp_is_gradual(self):
+        import time as _t
+        self.node.sub.cb(_Odom(x=1.0))
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_Odom(x=5.0))
+        self.guard.set_frozen(False)
+        self.node.sub.cb(_Odom(x=5.2))
+        first = self.node.pub.sent[-1].pose.pose.position.x
+        # 第一帧只走完一小段，不该直接到 1.0
+        self.assertGreater(first, 3.0)
+        self.assertTrue(self.guard.ramping)
+        _t.sleep(0.08)
+        self.node.sub.cb(_Odom(x=5.25))
+        last = self.node.pub.sent[-1].pose.pose.position.x
+        self.assertFalse(self.guard.ramping)
+        self.assertAlmostEqual(last, 1.05, places=2)
+
+    def test_recent_jump_window(self):
+        self.node.sub.cb(_Odom(x=1.0))
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_Odom(x=5.0))
+        self.guard.set_frozen(False)
+        self.node.sub.cb(_Odom(x=5.2))
+        self.assertTrue(self.guard.recent_jump(2.0))

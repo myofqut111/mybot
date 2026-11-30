@@ -10,7 +10,9 @@ nav_msgs/Odometry 的 twist 部分，供 EKF 作为**独立于轮式编码器**�
   * 匹配失败/退化/跳变/时间戳异常时**不发布**，绝不以零速代替（方案 §3.2、§5）。
   * 协方差用"基础值 + 三档质量"，分方向放大，不由 ICP 残差换算（方案 §5）。
 """
+import json
 import math
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -95,6 +97,11 @@ class ScanMatchOdom(Node):
         d('along_cos', 0.80)       # 弱方向与车体轴夹角余弦超过它才认得出是哪一路
         d('use_odom_init', True)
         d('publish_mid', True)     # 质量一般是否照发（方案允许，配合放大协方差）
+        # 只在不被信任时才喂 EKF：正常行驶时轮速可信，两路同时进 EKF 会在
+        # 转向/启停处互相拉扯（实测 33~34 s、123~124 s 各出现一次 0.6~0.7 m 的跑飞）
+        d('gate_on_trusted', True)
+        d('trusted_topic', '/slip/state')
+        d('trusted_timeout_s', 3.0)
 
         gp = self.get_parameter
         self.scan_topic = gp('scan_topic').value
@@ -121,20 +128,29 @@ class ScanMatchOdom(Node):
         self.along_cos = float(gp('along_cos').value)
         self.use_odom_init = bool(gp('use_odom_init').value)
         self.publish_mid = bool(gp('publish_mid').value)
+        self.gate_on_trusted = bool(gp('gate_on_trusted').value)
+        self.trusted_topic = gp('trusted_topic').value
+        self.trusted_timeout = float(gp('trusted_timeout_s').value)
 
         self._prev = None            # (t, pts)
         self._odom_prev = None       # (t, x, y, yaw)
         self._last_log = 0.0
         self._degen = 'none'
         self._degen_at = 0.0
-        self.stats = {'good': 0, 'mid': 0, 'drop': 0}
+        self._trusted = ''
+        self._trusted_at = 0.0
+        self._last_held_log = 0.0
+        self.stats = {'good': 0, 'mid': 0, 'drop': 0, 'held': 0}
 
         self.pub = self.create_publisher(Odometry, self.out_topic, 10)
         self.create_subscription(LaserScan, self.scan_topic, self._on_scan,
                                  qos_profile_sensor_data)
         self.create_subscription(Odometry, self.odom_topic, self._on_odom, 20)
+        from std_msgs.msg import String
+        self.create_subscription(String, self.trusted_topic, self._on_trusted, 10)
         self.get_logger().info(
-            '激光速度观测已启动：%s → %s（10 Hz 级别，只发 twist，不发 TF）'
+            '激光速度观测已启动：%s → %s（10 Hz 级别，只发 twist，不发 TF；'
+            '仅在位姿不可信时才发往 EKF）'
             % (self.scan_topic, self.out_topic))
 
     # ---------------- 输入 ----------------
@@ -148,6 +164,19 @@ class ScanMatchOdom(Node):
                          1 - 2 * (q.y * q.y + q.z * q.z))
         p = msg.pose.pose.position
         self._odom_prev = (self._stamp(msg), p.x, p.y, yaw)
+
+    def _on_trusted(self, msg):
+        """订阅 /slip/state 的 JSON，只取 trusted_state 决定要不要喂 EKF。"""
+        try:
+            data = json.loads(msg.data)
+        except Exception:                            # noqa: BLE001
+            return
+        t = data.get('trusted_state')
+        if t:
+            if t != self._trusted:
+                self.get_logger().info('位姿可信状态：%s → %s' % (self._trusted or '-', t))
+            self._trusted = str(t)
+            self._trusted_at = time.monotonic()
 
     def _odom_init(self, t0, t1):
         """用轮式 odom 的增量当 ICP 初值（方案 §5 要求记录并识别该依赖）。"""
@@ -231,6 +260,19 @@ class ScanMatchOdom(Node):
 
     # ---------------- 输出 ----------------
     def _emit(self, t, vx, vy, wz, sx, sy, sw, tier, q):
+        # 方案 §4 的"独立开关"再收紧一档：只在轮式被怀疑时才喂 EKF。
+        # 正常行驶时轮速可信，两路速度源同时进 EKF 会在转向/启停处互相拉扯。
+        if (self.gate_on_trusted and self._trusted_at > 0.0
+                and (time.monotonic() - self._trusted_at) <= self.trusted_timeout
+                and self._trusted == 'S0'):
+            self.stats['held'] += 1
+            now = time.monotonic()
+            if now - self._last_held_log >= 30.0:
+                self._last_held_log = now
+                self.get_logger().info(
+                    '位姿可信（S0）：激光速度暂不进 EKF，只保留统计'
+                    '（已暂存 %d 次）' % self.stats['held'])
+            return
         m = Odometry()
         m.header.stamp.sec = int(t)
         m.header.stamp.nanosec = int(round((t - int(t)) * 1e9))

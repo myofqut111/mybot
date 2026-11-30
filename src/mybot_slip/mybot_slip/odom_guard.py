@@ -9,11 +9,15 @@
 不像"停止发 odom"那样会把 EKF 饿死、把 TF 拉断。
 """
 import copy
+import time
 
 DEFAULTS = {
     'enabled': True,
     'in_topic': '/odom',
     'out_topic': '/odom_guarded',
+    # 解冻重锚不再一帧跳到位：在这么多秒里把偏移渐变过去，
+    # 免得 EKF 看到一个 1 m 级的位姿台阶（会在地图上留下拖尾）
+    'reanchor_ramp_s': 0.5,
     # 打滑时把位置方差放大多少倍（标准差约放大 sqrt(100)=10 倍）
     'position_factor': 100.0,
     'yaw_factor': 100.0,
@@ -33,8 +37,11 @@ class OdomCovarianceGuard(object):
         self._inflated = False
         self._frozen = False
         self._last_pose = None
-        self._offset = None
+        self._offset = (0.0, 0.0)
         self._reanchor_pending = False
+        self._ramp = None
+        self.last_jump_m = 0.0
+        self.last_jump_at = 0.0
         self.published = 0
         self.frozen_frames = 0
         # ROS 消息类型延迟导入：单测（不 source ROS）也能验证协方差算术
@@ -52,6 +59,16 @@ class OdomCovarianceGuard(object):
     @property
     def frozen(self):
         return self._frozen
+
+    @property
+    def ramping(self):
+        """重锚偏移是否还在渐变中（这期间写进地图就会留拖尾）。"""
+        return self._ramp is not None
+
+    def recent_jump(self, span_s=1.0):
+        """最近 span_s 秒内是否刚做过重锚。"""
+        return (self.last_jump_at > 0.0
+                and (time.monotonic() - self.last_jump_at) <= span_s)
 
     def subscriber_count(self):
         """有几路在听 /odom_guarded。为 0 说明 EKF 还在听 /odom，这层防护是空转。"""
@@ -112,22 +129,45 @@ class OdomCovarianceGuard(object):
         self.published += 1
 
     def _apply_offset(self, out):
-        """解冻后的第一个消息：把打滑期间攒下的位移从原点去掉。
+        """解冻后的第一帧：记下要把打滑期间攒下的位移扣掉多少。
 
-        不这么做的话，EKF 会在解冻那一帧看到一个 1 m 级的位姿跳变，
-        融合位姿会直接瞬移；重锚之后位姿保持连续，后续增量不受影响。
+        不扣的话，EKF 会在解冻那一帧看到一个 1 m 级的位姿跳变，融合位姿直接
+        瞬移、地图上留一条拖尾。扣的方式有两种：
+        - `reanchor_ramp_s > 0`：在几十毫秒里把偏移渐变过去（默认 0.5 s）；
+        - `reanchor_ramp_s == 0`：一帧跳到位（旧行为）。
         """
         p = out.pose.pose.position
         if self._reanchor_pending and self._last_pose is not None:
             self._reanchor_pending = False
-            self._offset = (p.x - self._last_pose.position.x,
-                            p.y - self._last_pose.position.y)
+            to = (p.x - self._last_pose.position.x,
+                  p.y - self._last_pose.position.y)
+            delta = (to[0] - self._offset[0], to[1] - self._offset[1])
+            self.last_jump_m = (delta[0] ** 2 + delta[1] ** 2) ** 0.5
+            self.last_jump_at = time.monotonic()
+            ramp = float(self.p.get('reanchor_ramp_s') or 0.0)
+            if ramp <= 0.0:
+                self._offset = to
+                self._ramp = None
+            else:
+                self._ramp = {'from': self._offset, 'to': to,
+                              't0': self.last_jump_at, 'span': ramp}
             self.node.get_logger().warn(
-                '编码器里程：解冻后重锚，去掉打滑期间累计的 %.2f m / %.2f m'
-                % (self._offset[0], self._offset[1]))
-        if self._offset is not None:
-            p.x -= self._offset[0]
-            p.y -= self._offset[1]
+                '编码器里程：解冻后重锚，扣掉打滑期间累计的 %.2f m / %.2f m（%.1f s 内渐变）'
+                % (delta[0], delta[1], max(ramp, 0.0)))
+        self._step_ramp()
+        p.x -= self._offset[0]
+        p.y -= self._offset[1]
+
+    def _step_ramp(self):
+        if self._ramp is None:
+            return
+        k = (time.monotonic() - self._ramp['t0']) / max(self._ramp['span'], 1e-3)
+        if k >= 1.0:
+            self._offset = self._ramp['to']
+            self._ramp = None
+            return
+        f, t = self._ramp['from'], self._ramp['to']
+        self._offset = (f[0] + (t[0] - f[0]) * k, f[1] + (t[1] - f[1]) * k)
 
     def _inflate(self, msg):
         p = self.p
