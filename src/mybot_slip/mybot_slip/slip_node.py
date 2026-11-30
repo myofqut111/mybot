@@ -735,7 +735,11 @@ class SlipNode(Node):
                                or self.odom_guard.recent_jump(1.0))
             # v2 §1：写不写图只看 L2 的可信状态，门控里不再拿轮速和激光做比较
             # （激光一致性只作为诊断计数保留，见 _update_laser_gate）。
-            self._map_allowed = bool(self.trusted.map_allowed and pose_ok and reanchor_ok)
+            # 重配准挂起（等 /set_pose 应答）期间也不许写图：
+            # 位姿马上要跳一次，这一段的扫描画上去就是错位帧。
+            reloc_ok = self._pending_realign is None
+            self._map_allowed = bool(self.trusted.map_allowed and pose_ok
+                                     and reanchor_ok and reloc_ok)
             if not self._map_allowed:
                 if not pose_ok:
                     self._map_pause_reason = '等第一帧融合位姿'
