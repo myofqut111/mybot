@@ -418,6 +418,19 @@ class SlipNode(Node):
         _trim_hist(self._laser_hist, t)
         self._laser_dist = self._add_dist('laser', t, vx)
 
+    @staticmethod
+    def _window_idle(win):
+        """窗口无效但"什么都没发生"：编码器与扫描都没动、也不是断流。"""
+        reason = str(win.get('reason') or '')
+        if '样本不足' in reason or '断流' in reason:
+            return False
+        try:
+            denc = abs(float(win.get('denc') or 0.0))
+            motion = float(win.get('motion') or 0.0)
+        except (TypeError, ValueError):
+            return False
+        return denc < 0.02 and motion < 0.02
+
     def _laser_ok_recent(self, span_s=1.0):
         """激光速度观测最近是否有效（退化的走廊里不能拿它当判官）。"""
         if self._laser_tw is None:
@@ -645,8 +658,11 @@ class SlipNode(Node):
                 scan_ok=self._scan_fresh(now),
                 imu_ok=not win.get('imu_stale'),
                 known_reason=action.get('reason', ''),
-                # "位姿可靠"：这个窗算出来了、配准收敛、并且不是疑似/确认异常
-                pose_ok=bool(win.get('valid')) and not verdict.get('slip'))
+                # "位姿可靠"：窗算出来了、配准收敛、不是疑似/确认异常。
+                # 车停着不动时窗口常因"没有指令"无效，但"什么都没发生"本身
+                # 就是可靠的，否则解冻后原地停着会一直卡在 S3。
+                pose_ok=((bool(win.get('valid')) or self._window_idle(win))
+                         and not verdict.get('slip')))
             if tstate in (self.trusted_mod.S1, self.trusted_mod.S3) and verdict.get('slip'):
                 # §9「确认前定位污染量」：疑似窗里被当成位移的编码器距离
                 self.metrics['pose_pollution_m'] += float(win.get('denc') or 0.0)
