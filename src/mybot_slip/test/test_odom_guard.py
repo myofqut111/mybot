@@ -327,13 +327,18 @@ class OdomGuardRealignTest(unittest.TestCase):
         self.assertAlmostEqual(out.pose.pose.position.x, 0.2 * math.cos(0.5), places=4)
         self.assertAlmostEqual(out.pose.pose.position.y, 0.2 * math.sin(0.5), places=4)
 
-    def test_realign_rotates_twist(self):
+    def test_realign_keeps_twist_in_body_frame(self):
+        """twist 在 base_link 车体系下，不随位姿重对齐旋转。
+
+        旋转 twist 会把"前进"变成"侧移/后退"（ekf.yaml 只融 vx），
+        解冻后 EKF 拿到的前向速度会缩水甚至反向。
+        """
         self.node.sub.cb(_Odom(x=0.0, yaw=0.0))
         self.guard.realign_to(0.0, 0.0, 1.0)
         self.node.sub.cb(_Odom(x=0.1, vx=0.2, yaw=0.0))
         out = self.node.pub.sent[-1]
-        self.assertAlmostEqual(out.twist.twist.linear.y,
-                               0.2 * math.sin(1.0), places=4)
+        self.assertAlmostEqual(out.twist.twist.linear.x, 0.2, places=4)
+        self.assertAlmostEqual(out.twist.twist.linear.y, 0.0, places=4)
 
     def test_history_offset_not_wiped_by_false_positive(self):
         """误判打滑（fake=0）时不能把之前累计的偏移清零，否则会前跳一大截。"""

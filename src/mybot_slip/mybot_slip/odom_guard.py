@@ -246,12 +246,14 @@ class OdomCovarianceGuard(object):
         return (gx, gy, gyaw)
 
     def _map_twist(self, out):
-        """速度也要按同一个旋转映射，否则 pose 与 twist 方向不一致。"""
-        vx = out.twist.twist.linear.x
-        vy = out.twist.twist.linear.y
-        rvx, rvy = _rot(vx, vy, -self._yaw_anchor)
-        out.twist.twist.linear.x = rvx
-        out.twist.twist.linear.y = rvy
+        """twist 不旋转。
+
+        nav_msgs/Odometry 的 twist 是在 `child_frame_id`（这里是 base_link 车体系）
+        下表达的，不是 odom 系——位姿按 -yaw_anchor 对齐之后，d(pose)/dt 的方向
+        已经自动等于车体系的前向，再转一次就会把"前进"转成"侧移/后退"，
+        而 ekf.yaml 只融 vx，解冻后前向速度会缩水甚至反向。
+        """
+        return
 
     def _pin(self, msg):
         """冻结期间的观测：位姿固定、速度为零、协方差取最小值（让 EKF 认）。"""

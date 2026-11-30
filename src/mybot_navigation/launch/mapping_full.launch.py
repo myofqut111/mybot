@@ -11,6 +11,7 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import Command, PathJoinSubstitution
+from launch.substitutions import PythonExpression
 
 
 def generate_launch_description():
@@ -51,15 +52,31 @@ def generate_launch_description():
                     {'odom0': ekf_odom_topic}])
 
     # 3) slam_toolbox 在线异步建图：发 map -> odom TF 和 /map
-    #    自定义配置钉死 base_frame=base_link，并加强回环/更信激光
-    slam_node = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(slam_share, 'launch', 'online_async_launch.py')),
+    #    自定义配置钉死 base_frame=base_link，并加强回环/更信激光。
+    #    scan 话题按"有没有 slip 门控"选配置：传 slam_scan_topic:=/scan_safe 时
+    #    用 safe 版（scan_topic: /scan_safe），否则沿用 filtered 版。这样单起
+    #    mapping_full + slip 也能吃到门控（含 0.6 s 延迟门控）。
+    _cfg_dir = os.path.join(nav_share, 'config')
+    _slam_share_launch = PythonLaunchDescriptionSource(
+        os.path.join(slam_share, 'launch', 'online_async_launch.py'))
+    _safe = PythonExpression([
+        "'", LaunchConfiguration('slam_scan_topic'), "' == '/scan_safe'"])
+    slam_node_safe = IncludeLaunchDescription(
+        _slam_share_launch,
         launch_arguments={
             'use_sim_time': 'false',
             'slam_params_file': os.path.join(
-                nav_share, 'config', 'mapper_params_online_async.yaml'),
-        }.items())
+                _cfg_dir, 'mapper_params_online_async_safe.yaml'),
+        }.items(),
+        condition=IfCondition(_safe))
+    slam_node = IncludeLaunchDescription(
+        _slam_share_launch,
+        launch_arguments={
+            'use_sim_time': 'false',
+            'slam_params_file': os.path.join(
+                _cfg_dir, 'mapper_params_online_async.yaml'),
+        }.items(),
+        condition=IfCondition(PythonExpression(["not (", _safe, ")"])))
 
     # 4) RViz 使用低负载配置；Jetson 上默认不启动。
     rviz_node = Node(
@@ -82,8 +99,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'ekf_odom_topic', default_value='/odom',
             description='EKF 的 odom0 输入；接 slip 守卫时传 /odom_guarded'),
+        DeclareLaunchArgument(
+            'slam_scan_topic', default_value='/scan_filtered',
+            description='slam 订阅的扫描；接 slip 建图门控时传 /scan_safe'),
         robot_state_publisher,
         ekf_node,
         slam_node,
+        slam_node_safe,
         rviz_node,
     ])

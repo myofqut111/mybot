@@ -1074,7 +1074,16 @@ class SlipNode(Node):
         self._set_pose_done = None
         if self.odom_guard is not None:
             self.odom_guard.realign_to(*pend)
-            self.odom_guard.set_frozen(False, fake_m=None)
+            # 等 /set_pose 这 0.25 s 里可能又触发了新的冻结：那时只翻基准、
+            # 不能顺手解冻，否则把刚建立的冻结又拆了。
+            if getattr(self, '_frozen_prev', False):
+                self.get_logger().warn(
+                    '重配准应答期间又进入冻结：只更新基准，保持冻结不解')
+            else:
+                self.odom_guard.set_frozen(False, fake_m=None)
+        if getattr(self, '_frozen_prev', False):
+            self._pending_realign = None
+            return
         self._unfreeze(None, realigned=True)
 
     def _unfreeze(self, fake, realigned=False):
