@@ -140,7 +140,7 @@ class TrustedState(object):
         if self.state == S4:
             return '不可判定（缺独立观测或多源冲突）'
         if self.state == S2:
-            return '确认打滑，位姿已冻结'
+            return '确认打滑（位姿冻结由节点按状态决定）'
         if self.state == S1:
             return '候选异常（疑似打滑），等确认'
         return ''

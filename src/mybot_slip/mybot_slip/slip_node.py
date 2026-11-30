@@ -763,12 +763,13 @@ class SlipNode(Node):
         # 《补充说明》§5.1：S1（候选）就要"暂缓位姿修正"——等确认再冻结已经晚了一窗，
         # 实测 20:30 那个包里确认前后各一窗的错误位移照样进了图（422 s 那 0.33 m）。
         trusted = getattr(self, '_last_trusted', 'S0') or 'S0'
-        # FAILED 不能再冻结：方案 §9.6 的 FAILED 是"放弃恢复、交给上层"，
-        # 但车还在被遥控开，冻结位姿等于让 EKF 停在原地（实测 1823 那个包
-        # 140 s 之后 filtered 一直不动、与 odom 差到 4 m，图全废）。
-        # 冻结只在"还有动作要收尾"的阶段生效，并且有最长时长兜底。
-        failed = self.machine.state == 'failed'
-        severe = (trusted != 'S0' and not failed) or conservative
+        # 冻结位姿的目的：打滑时空转的编码器位移不能进 EKF。
+        # 曾经为了让 FAILED 后不"卡住"而豁免了 FAILED（1823 那个包 filtered 停了
+        # 4 m），但 0.13.5 之后 FAILED 会在 10 s 内自动复位、0.15.1 又有
+        # "扣多少由编码器位移−激光位移判定"，所以冻结可以重新覆盖 FAILED：
+        # 真打滑照扣，车真走了则不扣（fake≈0）。
+        # 仍有 freeze_max_s 兜底，不会无限冻。
+        severe = (trusted != 'S0') or conservative
         if severe:
             if self._freeze_since is None:
                 self._freeze_since = now
