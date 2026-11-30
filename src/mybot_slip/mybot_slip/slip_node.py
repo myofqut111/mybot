@@ -110,7 +110,7 @@ class SlipNode(Node):
         self.declare_parameter('freeze_max_s', 15.0)   # 冻结最长时长，超过就放开
         self.declare_parameter('freeze_holdoff_s', 5.0)  # 强制放开后的冷静期，避免立刻又冻
         self.declare_parameter('refit_on_release', True)   # 解冻时用参考帧重配准直接校正位姿
-        self.declare_parameter('refit_quality_min', 0.65)
+        self.declare_parameter('refit_quality_min', 0.55)
         self.declare_parameter('refit_inliers_min', 30)
         self.declare_parameter('set_pose_service', '/set_pose')
         self.declare_parameter('fit_residual_scale', 0.05)
