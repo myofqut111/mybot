@@ -32,6 +32,7 @@ def _nodes(context):
     map_gate = _bool(LaunchConfiguration('map_gate').perform(context))
     map_scan = LaunchConfiguration('map_scan_topic').perform(context)
     laser_gate = _bool(LaunchConfiguration('map_gate_use_laser').perform(context))
+    gate_delay = float(LaunchConfiguration('gate_delay_s').perform(context))
 
     # 开了仲裁：执行器不能直接发 /cmd_vel，改发 /cmd_vel_slip 交给仲裁节点
     executor_cmd = '/cmd_vel_slip' if mux else cmd
@@ -55,6 +56,8 @@ def _nodes(context):
                 'map_scan_topic': map_scan,
                 # 方案 §6：只靠激光与轮速的一致性决定要不要暂停写图
                 'map_gate_use_laser': laser_gate,
+                # 延迟门控：扫描先压 gate_delay_s 再交 slam，等窗口判决出来
+                'gate_delay_s': gate_delay,
             }],
         ),
         Node(
@@ -116,6 +119,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'map_scan_topic', default_value='/scan_safe',
             description='建图门控的输出话题；slam 侧用 slam_scan_topic 指过来'),
+        DeclareLaunchArgument(
+            'gate_delay_s', default_value='0.6',
+            description='延迟门控：扫描先缓冲这么久再交 slam（0=关，恢复旧行为）'),
         DeclareLaunchArgument(
             'map_gate_use_laser', default_value='true',
             description='方案 §6：轮速与激光速度矛盾（或激光不可用）时也暂停写图；'

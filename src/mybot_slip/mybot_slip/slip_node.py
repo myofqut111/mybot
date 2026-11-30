@@ -140,6 +140,8 @@ class SlipNode(Node):
         # 方案《低成本激光速度接入 EKF 与建图门控》§6：激光-轮速一致性门控
         self.declare_parameter('scan_match_topic', '/scan_match/odom')
         self.declare_parameter('map_gate_use_laser', False)
+        # 延迟门控：0 = 关（扫描立即转发，旧行为）；0.6 s 足以覆盖一个窗口判决
+        self.declare_parameter('gate_delay_s', 0.6)
         self.declare_parameter('map_gate_conflict_v', 0.06)   # m/s
         self.declare_parameter('map_gate_conflict_w', 0.30)   # rad/s
         self.declare_parameter('map_gate_resume_windows', 5)
@@ -218,6 +220,9 @@ class SlipNode(Node):
             'laser_pauses': 0,
             'laser_resumes': 0,
             'laser_conflict_windows': 0,
+            # 延迟门控：缓冲到期才交 slam；被判为异常的窗口里的帧直接丢
+            'gate_delayed_dropped': 0,
+            'gate_delayed_released': 0,
             # v2 §1 两个验收指标
             'normal_pause_s': 0.0,     # 正常段被误停的时长（应接近 0）
             'abnormal_open_s': 0.0,    # 异常段还在写图的时长（应接近 0）
@@ -350,6 +355,10 @@ class SlipNode(Node):
         # 否则参考帧里已经含了这一窗的滑偏（0.4 s × 0.15 m/s ≈ 6 cm 起）。
         self._hist = deque(maxlen=400)
         self._last_win_t0 = None
+        # 延迟门控：扫描先压 gate_delay_s 再交 slam；被判异常的窗口时间段记下来，
+        # 缓冲里落在这些区间的帧直接丢弃（这是"确认前那 0.4 s"唯一的堵法）
+        self._scan_buf = deque(maxlen=200)
+        self._bad_intervals = []
         # 重配准与 /set_pose 的先后：先保持冻结，等 EKF 应答（或超时）再翻锚解冻
         self._pending_realign = None
         self._realign_deadline = 0.0
@@ -583,11 +592,45 @@ class SlipNode(Node):
         while self._hist and t - self._hist[0][0] > 1.5:
             self._hist.popleft()
         # §3：S1/S3/S4 暂停持久地图写入（原样给 slam 的那一路掐掉）
+        # 延迟门控：扫描不立刻交出去，先压 gate_delay_s。等窗口判决出来再决定
+        # 放不放——"确认前那 0.4 s"正是把错位姿画进图的窗口，只有延迟能堵住。
+        delay = float(self.p('gate_delay_s'))
+        if self.map_scan_pub is not None and delay > 0.0:
+            self._scan_buf.append((t, msg))
+            return
         if self.map_scan_pub is not None:
             if self._map_allowed:
                 self.map_scan_pub.publish(msg)
             else:
                 self.metrics['map_frames_dropped'] += 1
+
+    def _frame_is_bad(self, t, pad=0.05):
+        """这一帧是否落在"疑似/确认异常"的窗口里（两端各放宽 pad）。"""
+        for t0, t1 in self._bad_intervals:
+            if t0 - pad <= t <= t1 + pad:
+                return True
+        return False
+
+    def _flush_scans(self, now):
+        """把缓冲到期、且不属于异常窗口的帧交给 slam。"""
+        if self.map_scan_pub is None:
+            return
+        delay = float(self.p('gate_delay_s'))
+        if delay <= 0.0:
+            return
+        due = []
+        while self._scan_buf and self._scan_buf[0][0] <= now - delay:
+            due.append(self._scan_buf.popleft())
+        for t, msg in due:
+            if not self._map_allowed:
+                self.metrics['map_frames_dropped'] += 1
+                continue
+            if self._frame_is_bad(t):
+                self.metrics['map_frames_dropped'] += 1
+                self.metrics['gate_delayed_dropped'] += 1
+                continue
+            self.map_scan_pub.publish(msg)
+            self.metrics['gate_delayed_released'] += 1
 
     def _on_cmd(self, msg):
         t = self._now()
@@ -694,6 +737,10 @@ class SlipNode(Node):
             verdict = self._evaluate(win)
             if verdict.get('slip'):
                 self._suspect_until = now + float(self.p('suspect_hold_s'))
+                # 记下这一段"位姿不可信"的时间，延迟门控据此丢缓冲里的帧
+                self._bad_intervals.append((float(win.get('t0') or now),
+                                            float(win.get('t1') or now)))
+                del self._bad_intervals[:-4]
             self._last_verdict = verdict
             # 每个窗都刷新：窗口正常就清空。否则那句话会从启动一直挂到进程退出，
             # 看上去像"一直在报 0 条 odom"，其实早就不报了。
@@ -749,6 +796,8 @@ class SlipNode(Node):
                     self._map_pause_reason = self.trusted.map_pause_reason
             else:
                 self._map_pause_reason = ''
+            # 延迟门控：把到期且不属于异常窗口的帧放给 slam
+            self._flush_scans(now)
             # 两个验收指标：正常段被误停、异常段没停
             prev = self._last_tick or now
             print_dt = max(0.0, min(now - prev, 1.0))
