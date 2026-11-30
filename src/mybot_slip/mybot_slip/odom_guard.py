@@ -130,7 +130,10 @@ class OdomCovarianceGuard(object):
             out.twist.twist.angular.z = 0.0
             self.frozen_frames += 1
         else:
-            self._apply_offset(out)
+            if getattr(self, '_realign', None) is not None:
+                self._apply_realign(out)
+            else:
+                self._apply_offset(out)
             self._last_pose = copy.deepcopy(out.pose.pose)
         if self._frozen:
             # 冻结时反过来：把"钉住不放"的位姿用**小协方差**送出去。
@@ -142,6 +145,31 @@ class OdomCovarianceGuard(object):
             self._inflate(out)
         self._pub.publish(out)
         self.published += 1
+
+    def realign_to(self, x, y, yaw):
+        """把位姿基准直接对齐到给定值（下一帧生效，无渐变）。
+
+        用法：解冻时用"冻结前参考帧 ⊕ 激光重配准净位移"算出真实位姿，
+        既抹掉冻结前滑偏，也补回恢复期的真实运动（含航向）。
+        """
+        self._realign = (float(x), float(y), float(yaw))
+
+    def _apply_realign(self, out):
+        rx = out.pose.pose.position.x
+        ry = out.pose.pose.position.y
+        ryaw = _yaw(out.pose.pose.orientation)
+        tx, ty, tyaw = self._realign
+        self._realign = None
+        # 约定：发布值 = 原始值 − offset，所以 offset 取"原始 − 目标"
+        self._offset = (rx - tx, ry - ty)
+        self._offset_yaw = _wrap(ryaw - tyaw)
+        self._ramp = None
+        self.last_jump_m = span_of(self._offset)
+        self.last_jump_at = time.monotonic()
+        out.pose.pose.position.x -= self._offset[0]
+        out.pose.pose.position.y -= self._offset[1]
+        _set_yaw(out.pose.pose.orientation,
+                 _wrap(ryaw - self._offset_yaw))
 
     def _apply_offset(self, out):
         """解冻后的第一帧：记下要把打滑期间攒下的位移扣掉多少。

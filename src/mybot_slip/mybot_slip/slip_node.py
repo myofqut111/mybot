@@ -31,6 +31,8 @@ from . import criteria as criteria_mod
 from . import ranges as ranges_mod
 from . import state as state_mod
 from . import windows as windows_mod
+from .odom_guard import _wrap as _wrap_mod
+from .odom_guard import _set_yaw as _set_yaw_quat
 
 WHEEL_WARN_PERIOD = 10.0
 
@@ -107,6 +109,10 @@ class SlipNode(Node):
         self.declare_parameter('covariance_guard', True)
         self.declare_parameter('freeze_max_s', 15.0)   # 冻结最长时长，超过就放开
         self.declare_parameter('freeze_holdoff_s', 5.0)  # 强制放开后的冷静期，避免立刻又冻
+        self.declare_parameter('refit_on_release', True)   # 解冻时用参考帧重配准直接校正位姿
+        self.declare_parameter('refit_quality_min', 0.65)
+        self.declare_parameter('refit_inliers_min', 30)
+        self.declare_parameter('set_pose_service', '/set_pose')
         self.declare_parameter('odom_guard_out', '/odom_guarded')
         self.declare_parameter('covariance_position_factor', 100.0)
         self.declare_parameter('covariance_yaw_factor', 100.0)
@@ -329,6 +335,11 @@ class SlipNode(Node):
         self._freeze_since = None
         self._freeze_timeout_warned = False
         self._freeze_holdoff_until = 0.0
+        self._ref_scan = None
+        self._ref_pose = None
+        self._ref_yaw_int = 0.0
+        self._last_scan = None
+        self._set_pose_cli = None
 
         # 20 Hz 轮询：窗口是 0.3 s，20 Hz 足够不丢边界
         self.create_timer(0.05, self._tick)
@@ -496,6 +507,7 @@ class SlipNode(Node):
         t = self._stamp(msg, self._now())
         self._alive['imu'] += 1
         self._last_stamps['imu'] = t
+        self._gz = float(msg.angular_velocity.z)   # 冻结期间用来做转角初值
         self.agg.add_imu(t, msg.angular_velocity.z)
         # 方案 §12：tilt 用加速度的重力方向估，超过 10° 说明 2D 假设不成立
         ax = msg.linear_acceleration.x
@@ -536,6 +548,7 @@ class SlipNode(Node):
         self._last_stamps['scan'] = t
         if not msg.ranges:
             return
+        self._last_scan = msg
         self.agg.add_scan(t, msg)
         # §3：S1/S3/S4 暂停持久地图写入（原样给 slam 的那一路掐掉）
         if self.map_scan_pub is not None:
@@ -693,6 +706,9 @@ class SlipNode(Node):
             # 两个验收指标：正常段被误停、异常段没停
             prev = self._last_tick or now
             print_dt = max(0.0, min(now - prev, 1.0))
+            if getattr(self, '_frozen_prev', False):
+                # 冻结期间用陀螺积分拿"转角初值"，供解冻重配准使用
+                self._ref_yaw_int += float(getattr(self, '_gz', 0.0)) * print_dt
             if tstate == self.trusted_mod.S0 and not self._map_allowed:
                 self.metrics['normal_pause_s'] += print_dt
             if tstate != self.trusted_mod.S0 and self._map_allowed:
@@ -822,13 +838,20 @@ class SlipNode(Node):
                 # 进入冻结：记下两条路程的起点（含 S1 那一窗，确认前的假位移也能追回）
                 self._frozen_snap = (self._odom_dist, self._laser_dist)
                 self._frozen_prev = True
+                self._capture_reference()
                 self.odom_guard.set_frozen(True)
             elif not severe and self._frozen_prev:
                 self._frozen_prev = False
                 snap = self._frozen_snap
                 self._frozen_snap = None
                 fake = None
-                if snap is not None:
+                refit = self._refit_pose()
+                if refit:
+                    # 有特征可用：位姿已按"参考帧 ⊕ 重配准净位移"直接校正，
+                    # 不再用里程计减激光的粗估去扣。
+                    self._ref_scan = None
+                    self._ref_pose = None
+                elif snap is not None:
                     d_odom = max(0.0, self._odom_dist - snap[0])
                     d_laser = max(0.0, self._laser_dist - snap[1])
                     fake = max(0.0, d_odom - d_laser)
@@ -868,6 +891,86 @@ class SlipNode(Node):
                                                 % self.trusted.reason})
         elif self.trusted.state in (self.trusted_mod.S0, self.trusted_mod.S1):
             self._s4_reported = False
+
+    def _capture_reference(self):
+        """冻结前留一份"干净参考"：扫描 + 位姿 + 从此开始的 IMU 转角积分。"""
+        self._ref_scan = self._last_scan
+        self._ref_pose = self._pose
+        self._ref_yaw_int = 0.0
+
+    def _refit_pose(self):
+        """解冻时用"参考帧 ↔ 当前帧"重配准，直接把位姿校正到真实位置。
+
+        只补 x/y 是不够的：冻结期间车可能后退过、转过向，冻结前 0.4 s 的滑偏
+        也还在。这里有特征就直接量"净位移（含航向）"，让 odom 基准与 EKF 位姿
+        一起回到真实值，而不是继续在错位姿上积分。
+        """
+        if not bool(self.p('refit_on_release')):
+            return False
+        if self.odom_guard is None or self._ref_scan is None or self._last_scan is None:
+            return False
+        pose = self._ref_pose
+        if pose is None:
+            return False
+        try:
+            fit = self.ranges_mod.fit_translation(
+                self._ref_scan, self._last_scan,
+                params={'min_quality': 0.0,
+                        'residual_scale_m': float(self.p('fit_residual_scale'))},
+                init=(0.0, 0.0, float(self._ref_yaw_int)))
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warn('解冻重配准异常：%s' % exc)
+            return False
+        if not fit.get('ok'):
+            self.get_logger().warn('解冻重配准不可用（%s），退回里程计扣除' % fit.get('reason'))
+            return False
+        q = float(fit.get('quality') or 0.0)
+        inl = int(fit.get('beams') or 0)
+        if q < float(self.p('refit_quality_min')) or inl < int(self.p('refit_inliers_min')):
+            self.get_logger().warn(
+                '解冻重配准质量不足（可信度 %.2f / 内点 %d），保持 S3 不放行，'
+                '退回里程计扣除' % (q, inl))
+            return False
+        dx, dy = float(fit['dx']), float(fit['dy'])
+        dth = float(fit['dtheta'])
+        cy, sy = math.cos(pose[2]), math.sin(pose[2])
+        tx = pose[0] + cy * dx - sy * dy
+        ty = pose[1] + sy * dx + cy * dy
+        tyaw = _wrap_mod(pose[2] + dth)
+        self.odom_guard.realign_to(tx, ty, tyaw)
+        self._call_set_pose(tx, ty, tyaw, q)
+        self.get_logger().warn(
+            '解冻重配准：净位移 %.3f / %.3f m / %.3f rad（可信度 %.2f，内点 %d）'
+            '→ 位姿校正到 (%.2f, %.2f, %.2f)'
+            % (dx, dy, dth, q, inl, tx, ty, tyaw))
+        return True
+
+    def _call_set_pose(self, x, y, yaw, quality):
+        """直接告诉 EKF 新位姿（robot_localization 的 /set_pose 服务）。"""
+        try:
+            if self._set_pose_cli is None:
+                from robot_localization.srv import SetPose  # 延迟导入
+                self._set_pose_cli = self.create_client(
+                    SetPose, str(self.p('set_pose_service')))
+            cli = self._set_pose_cli
+            if not cli.service_is_ready():
+                self.get_logger().warn('EKF 的 %s 不在，位姿只改了 odom 基准'
+                                       % self.p('set_pose_service'))
+                return
+            from geometry_msgs.msg import PoseWithCovarianceStamped
+            req = SetPose.Request()
+            req.pose.header.stamp = self.get_clock().now().to_msg()
+            req.pose.header.frame_id = 'odom'
+            req.pose.pose.pose.position.x = x
+            req.pose.pose.pose.position.y = y
+            _set_yaw_quat(req.pose.pose.pose.orientation, yaw)
+            cov = [0.0] * 36
+            cov[0] = cov[7] = max(1e-4, (1.0 - min(1.0, quality)) * 0.05)
+            cov[35] = cov[0]
+            req.pose.pose.covariance = cov
+            cli.call_async(req)
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warn('调用 /set_pose 失败：%s' % exc)
 
     def p(self, name):
         return self.get_parameter(name).value

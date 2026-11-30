@@ -91,9 +91,9 @@ class _TwistMsg(object):
 
 
 class _Odom(object):
-    def __init__(self, pos_var=0.01, yaw_var=0.01, x=0.0, y=0.0, vx=0.15, wz=0.0):
+    def __init__(self, pos_var=0.01, yaw_var=0.01, x=0.0, y=0.0, vx=0.15, wz=0.0, yaw=0.0):
         self.pose = _Pose(pos_var, yaw_var)
-        self.pose.pose = _PoseMsg(x, y)
+        self.pose.pose = _PoseMsg(x, y, yaw)
         self.twist = _Twist(pos_var, yaw_var)
         self.twist.twist = _TwistMsg(vx, wz)
 
@@ -305,3 +305,23 @@ class OdomGuardPinTest(unittest.TestCase):
         self.guard.set_inflated(True)
         self.node.sub.cb(_Odom(x=1.2))
         self.assertGreater(self.node.pub.sent[-1].pose.covariance[0], 1e-2)
+
+
+class OdomGuardRealignTest(unittest.TestCase):
+    """解冻重配准后的基准对齐：下一帧起 /odom_guarded 就等于给定的真实位姿。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_realign_offsets_next_frame(self):
+        self.node.sub.cb(_Odom(x=-3.0, yaw=0.0))
+        self.guard.realign_to(-2.5, 1.0, 0.2)
+        self.node.sub.cb(_Odom(x=-3.2, yaw=0.0))
+        out = self.node.pub.sent[-1]
+        self.assertAlmostEqual(out.pose.pose.position.x, -2.5, places=4)
+        self.assertAlmostEqual(out.pose.pose.position.y, 1.0, places=4)
+        # 之后的帧保持同样的偏移
+        self.node.sub.cb(_Odom(x=-3.4, yaw=0.0))
+        out2 = self.node.pub.sent[-1]
+        self.assertAlmostEqual(out2.pose.pose.position.x, -2.7, places=4)
