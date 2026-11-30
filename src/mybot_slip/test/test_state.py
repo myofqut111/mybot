@@ -241,9 +241,10 @@ class NoExecutorTest(unittest.TestCase):
         self.assertEqual(m.state, st.NORMAL)
 
     def test_failed_needs_upper_reset_by_default(self):
-        """方案 §9.6：默认不自动复位，要上层 reset（静止 reset_hold_s 后生效）。"""
+        """人工 reset 路径（auto_reset_failed=False 时）"""
         m = st.SlipStateMachine({'confirm_window_s': 0.0, 'max_recovery': 2,
-                                 'recovery_cooldown_s': 5.0})
+                                 'recovery_cooldown_s': 5.0,
+                                 'auto_reset_failed': False})
         self._confirm(m)
         for i in range(3):
             m.on_action_done(1.0 + i, ok=False)

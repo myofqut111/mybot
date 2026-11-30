@@ -35,7 +35,8 @@ DEFAULTS = {
     'max_recovery': 2,         # 方案 §7：一个恢复周期最多试两次
     'alternate_after_fail': True,   # 失败后换姿势（后退<->转向）；关掉就重复同一种
     'recovery_cooldown_s': 5.0,   # 方案 §9.6：FAILED 复位后 5 s 冷却
-    'auto_reset_failed': False,   # 方案 §9.6：FAILED 要上层 reset，不自动复位
+    'auto_reset_failed': True,    # 实测每次顶死都要人工复位太烦：失败后自动复位
+    'auto_reset_after_s': 10.0,   # 自动复位的等待时长（会先发 /slip/fault 上报）
     'reset_hold_s': 2.0,          # 复位前要静止 2 s
     'settle_s': 0.3,           # 方案 §9.5：CHECK 前静止 0.3 s
     'stall_hold_s': 0.6,       # 方案 §12 Tstall：堵转要持续 0.6 s
@@ -119,12 +120,13 @@ class SlipStateMachine(object):
             # 方案 §9.6：FAILED 要上层 reset/人工复位（静止 2 s + 冷却 5 s）。
             # auto_reset_failed=True 时退回"冷却结束自动复位"的老行为，方便调试。
             if self.p.get('auto_reset_failed', False):
-                if self.failed_at is not None and \
-                        now - self.failed_at >= self.p['recovery_cooldown_s']:
+                wait = float(self.p.get('auto_reset_after_s', 10.0))
+                if self.failed_at is not None and now - self.failed_at >= max(
+                        wait, self.p['recovery_cooldown_s']):
                     self.reset_failure()
                     self.cooldown_until = None
                     return {'action': 'reset', 'state': self.state,
-                            'reason': '失败冷却结束，重新观察'}
+                            'reason': '失败后 %.0f s 自动复位（已上报故障，重新观察）' % wait}
                 return self._idle('failed')
             if self._reset_req_at is not None and \
                     self.failed_at is not None and \
