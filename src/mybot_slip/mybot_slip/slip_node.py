@@ -235,6 +235,8 @@ class SlipNode(Node):
         self._last_nav_blocked_at = None
         self._last_trusted = 'S0'
         self._s4_reported = False
+        self._s4_at = None
+        self._s4_holdoff = 0.0
 
         # 方案 §10.1 明确要求「而不是停止 SLAM 节点或切断激光输入」，
         # 所以不再构造 slam_guard / PausePolicy；保护地图靠 odom_guard 放协方差。
@@ -312,7 +314,8 @@ class SlipNode(Node):
         # 方案 §3：激光速度观测（没有这个节点时只是收不到，不影响原有逻辑）
         self.create_subscription(Odometry, gp('scan_match_topic').value,
                                  self._on_scan_match, QoSProfile(depth=10))
-
+        self.declare_parameter('reset_service', '/slip/reset')
+        self.declare_parameter('s4_timeout_s', 10.0)
         # 方案 §9.6：FAILED 要上层复位（静止 2 s + 冷却 5 s 后生效）
         self.declare_parameter('reset_service', '/slip/reset')
         try:
@@ -824,6 +827,7 @@ class SlipNode(Node):
                 # "位姿可靠"：窗算出来了、配准收敛、不是疑似/确认异常。
                 # 车停着不动时窗口常因"没有指令"无效，但"什么都没发生"本身
                 # 就是可靠的，否则解冻后原地停着会一直卡在 S3。
+                allow_s4=(now >= self._s4_holdoff),
                 pose_ok=((bool(win.get('valid')) or self._window_idle(win))
                          and not verdict.get('slip')))
             if tstate in (self.trusted_mod.S1, self.trusted_mod.S3) and verdict.get('slip'):
@@ -1069,6 +1073,8 @@ class SlipNode(Node):
             self._conservative_reported = False
 
         # §3 S4：不可判定 —— 安全停车、取消任务、上报，且禁止自动恢复
+        # 0.26.2：停留超过 s4_timeout_s 后自动复位回 S3 复检（写图/导航仍禁），
+        # 免得激光一时断流就把车锁死到只能人工 /slip/reset。
         if self.trusted.state == self.trusted_mod.S4:
             self._hold_still(now, force=True)
             if not self._s4_reported:
@@ -1078,8 +1084,20 @@ class SlipNode(Node):
                 self._on_failed(now, {'reason': 'S4 不可判定（%s）：安全停车、'
                                                 '取消当前任务并上报，禁止自动恢复'
                                                 % self.trusted.reason})
+            if self._s4_at is None:
+                self._s4_at = now
+            elif now - self._s4_at >= float(self.get_parameter('s4_timeout_s').value):
+                self.machine.reset_failure()
+                self.trusted.note_s4_timeout()
+                self._s4_at = None
+                self._s4_reported = False
+                self._s4_holdoff = now + float(self.get_parameter('s4_timeout_s').value)
+                self.get_logger().info(
+                    'S4 停留 %.1f s，自动复位：回到 S3 复检（期间仍禁写图、禁自动导航）'
+                    % float(self.get_parameter('s4_timeout_s').value))
         elif self.trusted.state in (self.trusted_mod.S0, self.trusted_mod.S1):
             self._s4_reported = False
+            self._s4_at = None
 
     def _capture_reference(self, t0=None):
         """冻结前留一份"干净参考"：扫描 + 位姿 + 从此开始的 IMU 转角积分。

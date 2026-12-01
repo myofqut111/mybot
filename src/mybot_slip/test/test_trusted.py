@@ -192,3 +192,25 @@ class HoldAfterReleaseTest(unittest.TestCase):
         bad = {'slip': True, 'type': 'LINEAR_SLIP'}
         st, _ = self.m.update(bad, pose_ok=True)
         self.assertIn(st, ('S1', 'S2'))
+
+
+class S4TimeoutTest(unittest.TestCase):
+    """0.26.2：S4 超时回到 S3 复检，且冷静期内不再立刻判回 S4。"""
+
+    def test_s4_timeout_goes_to_s3(self):
+        t = T.TrustedState()
+        st, _ = t.update(v(), machine_state='slip', scan_ok=False)
+        self.assertEqual(st, T.S4)
+        t.note_s4_timeout()
+        self.assertEqual(t.state, T.S3)
+        self.assertTrue(t.holding)
+        self.assertFalse(t.map_allowed)
+        self.assertFalse(t.nav_allowed)
+
+    def test_allow_s4_false_does_not_reenter(self):
+        t = T.TrustedState()
+        t.update(v(), machine_state='slip', scan_ok=False)
+        t.note_s4_timeout()
+        # 冷静期内：即使激光仍不可用、仍在打滑，也不能再判 S4
+        st, _ = t.update(v(), machine_state='slip', scan_ok=False, allow_s4=False)
+        self.assertNotEqual(st, T.S4)

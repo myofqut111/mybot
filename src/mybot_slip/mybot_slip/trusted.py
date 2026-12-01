@@ -74,6 +74,13 @@ class TrustedState(object):
             return
         self._holding = True
         self._hold_clean = 0
+
+    def note_s4_timeout(self):
+        """0.26.2：S4 停留超时 → 回到 S3 缓冲复检（写图/导航仍然禁）。"""
+        self._holding = True
+        self._hold_clean = 0
+        self._conflict = 0
+        self._enter(S3, 'S4 超时自动复位，回到解冻缓冲复检')
     def note_pose_jump(self, dist):
         """恢复后位姿跳变超限：进入 S3，直到重定位完成。"""
         if dist >= float(self.p['pose_jump_m']):
@@ -89,7 +96,8 @@ class TrustedState(object):
 
     # ---- 每窗更新 -------------------------------------------------
     def update(self, verdict, *, machine_state='normal', confirmed=False,
-               scan_ok=True, imu_ok=True, known_reason='', pose_ok=True):
+               scan_ok=True, imu_ok=True, known_reason='', pose_ok=True,
+               allow_s4=True):
         """返回 (state, reason)。"""
         vtype = (verdict or {}).get('type')
         slip = bool((verdict or {}).get('slip'))
@@ -116,9 +124,10 @@ class TrustedState(object):
             self._conflict = 0
 
         # S4：原因不明（传感器互相矛盾且持续）或缺独立观测还要动
-        if self._conflict >= int(self.p['conflict_windows_s4']):
+        # allow_s4=False 用于 S4 超时后的冷静期：暂时别再判 S4，让 S3 缓冲接管
+        if allow_s4 and self._conflict >= int(self.p['conflict_windows_s4']):
             return self._enter(S4, '多源持续冲突且无法判断原因（%d 窗）' % self._conflict)
-        if not scan_ok and (slip or machine_state != 'normal'):
+        if allow_s4 and not scan_ok and (slip or machine_state != 'normal'):
             return self._enter(S4, '没有独立位移观测（激光不可用），不能判断也不能恢复')
 
         # S3：定位受限——来源持续冲突 / 恢复后位姿跳变待重定位
