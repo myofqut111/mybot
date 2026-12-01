@@ -349,6 +349,8 @@ class SlipNode(Node):
         self._jump_reported = False
         self._conservative_reported = False
         self._guard_warned = False
+        self._last_guard_warn = None
+        self._guard_subs = -1
         self._freeze_since = None
         self._freeze_timeout_warned = False
         self._freeze_holdoff_until = 0.0
@@ -1710,16 +1712,21 @@ class SlipNode(Node):
                 fit_txt = '配准 无'
             if self.odom_guard is not None:
                 subs = self.odom_guard.subscriber_count()
-                if subs == 0 and not self._guard_warned:
-                    self._guard_warned = True
-                    self.get_logger().error(
-                        '没人订阅 %s：EKF 的 odom0 还在听 /odom，'
-                        '协方差放大和冻结都不会生效！'
-                        '请用 robot.launch.py（with_slip:=true）启动，'
-                        '或手动传 navigation 的 ekf_odom_topic:=%s'
-                        % (self.p('odom_guard_out'), self.p('odom_guard_out')))
-                elif subs > 0:
-                    self._guard_warned = False
+                if subs == 0:
+                    # 只在启动时报一次等于没人看得见——1841 那轮就是保护根本没接上、
+                    # 位姿照样按原始 odom 积分。改成每 10 s 再喊一次，直到有人订阅。
+                    if (self._last_guard_warn is None
+                            or now - self._last_guard_warn > 10.0):
+                        self._last_guard_warn = now
+                        self.get_logger().error(
+                            '没人订阅 %s：EKF 的 odom0 还在听 /odom，'
+                            '协方差放大和冻结都不会生效！'
+                            '请用 robot.launch.py（with_slip:=true）启动，'
+                            '或手动传 navigation 的 ekf_odom_topic:=%s'
+                            % (self.p('odom_guard_out'), self.p('odom_guard_out')))
+                else:
+                    self._last_guard_warn = None
+                self._guard_subs = subs
             self.get_logger().info(
                 '采样 odom %.1f wheel %.1f imu %.1f scan %.1f cmd %.1f Hz｜'
                 '状态 %s｜冻结 %s｜%s｜最近原因 %s｜窗 t0=%.2f now=%.2f 样本 odom=%d cmd=%d 首 %.2f 末 %.2f｜'
