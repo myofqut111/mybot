@@ -204,7 +204,17 @@ class OdomCovarianceGuard(object):
             changed = True
         if yaw_fake is not None:
             # published_yaw = raw_yaw − yaw_anchor：把假转角加进锚点就等于
-            # 让发布航向少转这么多，即扣掉轮子凭空转出来的角度
+            # 让发布航向少转这么多，即扣掉轮子凭空转出来的角度。
+            #
+            # 但位置映射是 P = A_guard + R(−ψ)·(raw − A_raw)，直接改 ψ 会
+            # 让整个 (raw − A_raw) 向量绕锚点旋转——锚点离车几米时，0.1 rad
+            # 就能甩出半米（0.23.0 实测 0.543 m 的假跳变就是这么来的）。
+            # 所以先把锚点搬到"当前位姿"上（此时 raw − A_raw = 0，旋转不产生
+            # 位移），再改 ψ，发布位姿保持不动。
+            p_now = self._map_pose(raw)
+            self._raw_anchor = (float(raw[0]), float(raw[1]))
+            if p_now is not None:
+                self._guard_anchor = (float(p_now[0]), float(p_now[1]))
             self._yaw_anchor = _wrap(self._yaw_anchor + float(yaw_fake))
             self.last_jump_yaw = float(yaw_fake)
             if abs(float(yaw_fake)) > 1e-6:

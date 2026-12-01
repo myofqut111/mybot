@@ -413,3 +413,33 @@ class OdomGuardYawFakeTest(unittest.TestCase):
         self.node.sub.cb(_OdomR(x=1.0, yaw=0.5))
         yaw = _yaw(self.node.pub.sent[-1].pose.pose.orientation)
         self.assertAlmostEqual(yaw, 0.3, places=3)
+
+
+class YawAnchorNoJumpTest(unittest.TestCase):
+    """改 yaw_anchor 不能让发布位置跳（0.23.0 实测甩出 0.543 m 的回归）。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_yaw_change_keeps_position(self):
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        before = self.node.pub.sent[-1].pose.pose.position
+        x0, y0 = before.x, before.y
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        # 只扣假转角，不扣位移
+        self.guard.set_frozen(False, 0.0, -0.111)
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        after = self.node.pub.sent[-1].pose.pose.position
+        self.assertLess(abs(after.x - x0), 1e-6)
+        self.assertLess(abs(after.y - y0), 1e-6)
+
+    def test_yaw_change_at_distance(self):
+        # 先走到离原点 4 m 的地方再改 yaw，同样不许跳
+        self.node.sub.cb(_OdomR(x=4.0, yaw=0.0))
+        x0 = self.node.pub.sent[-1].pose.pose.position.x
+        self.guard.set_frozen(True)
+        self.guard.set_frozen(False, 0.0, -0.111)
+        self.node.sub.cb(_OdomR(x=4.0, yaw=0.0))
+        self.assertLess(abs(self.node.pub.sent[-1].pose.pose.position.x - x0), 1e-6)
