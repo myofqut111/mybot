@@ -63,7 +63,10 @@ class ConfirmTest(unittest.TestCase):
     def test_drop_back_to_normal(self):
         m = st.SlipStateMachine({'confirm_window_s': 0.0})
         m.step(0.0, verdict('LINEAR_SLIP'))
+        # 0.23.2：第一个空窗会被容忍（B 方案），第二个干净窗才退回 NORMAL
         m.step(0.3, verdict())
+        self.assertEqual(m.state, st.SLIP)
+        m.step(0.6, verdict())
         self.assertEqual(m.state, st.NORMAL)
 
 
@@ -262,3 +265,46 @@ class NoExecutorTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ConfirmGapTest(unittest.TestCase):
+    """0.23.2（B 方案）：确认期允许夹 1 个"停着/抖一下"的空窗。"""
+
+    def _m(self):
+        return st.SlipStateMachine({'confirm_window_s': 0.0})
+
+    def _clean(self, move=0.0):
+        v = verdict()
+        v['move_m'] = move
+        return v
+
+    def test_one_gap_then_confirm(self):
+        m = self._m()
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        out = m.step(0.4, self._clean(0.0))
+        self.assertEqual(m.state, st.SLIP)
+        self.assertIn('容忍空窗', out['reason'])
+        out = m.step(0.8, verdict('LINEAR_SLIP', denc=0.06))
+        self.assertEqual(out['action'], 'back')
+
+    def test_two_gaps_drop(self):
+        m = self._m()
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.4, self._clean(0.0))
+        out = m.step(0.8, self._clean(0.0))
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertEqual(out['reason'], 'dropped')
+
+    def test_gap_too_long_drop(self):
+        m = self._m()
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        out = m.step(2.0, self._clean(0.0))   # 超过 confirm_gap_s 1.5 s
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertEqual(out['reason'], 'dropped')
+
+    def test_clean_forward_window_drop(self):
+        m = self._m()
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        out = m.step(0.4, self._clean(0.25))  # 车明显在往前走
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertEqual(out['reason'], 'dropped')

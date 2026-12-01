@@ -26,6 +26,9 @@ import math
 
 DEFAULTS = {
     'confirm_windows': 2,      # 连续几个窗有滑移才算确认（再叠加 confirm_window_s 防抖）
+    'confirm_gap_windows': 1,  # 确认期最多容忍几个"停着/抖动"的空窗（真机短打滑多半只占 1 窗）
+    'confirm_gap_s': 1.5,      # 距首次候选超过这么久就不再容忍（避免把两段无关抖动拼起来）
+    'confirm_clear_move_m': 0.10,  # 空窗里车体走了这么多 = 明显在正常往前走，立刻清零
     'confirm_window_s': 0.0,   # 方案 §12：只要求 Nconfirm=2 个连续窗（Tw 0.40 s 即 0.8 s）
     'release_windows': 2,      # 连续几个窗干净才回 NORMAL
     'back_verify_ratio': 0.6,  # 后退实测 >= 期望*此值 才算成功
@@ -69,6 +72,7 @@ class SlipStateMachine(object):
         self.state = NORMAL
         self.type = None                 # 当前认定的滑移类型
         self.slip_count = 0
+        self.slip_gaps = 0               # 确认期已容忍的空窗数（B 方案）
         self.clean_count = 0
         self.first_slip_at = None
         self.first_stall_at = None
@@ -263,6 +267,7 @@ class SlipStateMachine(object):
     def _step_normal(self, now, verdict):
         if not verdict.get('slip'):
             self.slip_count = 0
+            self.slip_gaps = 0
             self.first_slip_at = None
             return self._idle('normal')
         if self.slip_count == 0 or self.first_slip_at is None:
@@ -287,6 +292,7 @@ class SlipStateMachine(object):
     def _step_slip(self, now, verdict):
         if verdict.get('slip'):
             self.slip_count += 1
+            self.slip_gaps = 0
             self.type = verdict.get('type')
             first = self.first_slip_at if self.first_slip_at is not None else now
             span = now - first
@@ -298,9 +304,23 @@ class SlipStateMachine(object):
                     return self._idle('slip confirmed (recovery disabled)')
                 return self._start_recovery(now, verdict)
             return self._idle('confirming')
-        # 中间闪了一窗干净：退回 NORMAL，但保留类型供日志
+        # 中间闪了一窗干净。0.23.2 起不再立刻清零（真机短打滑常常只占 1 个窗，
+        # 中间夹一个"停着/抖一下"的空窗很常见），但要满足三个条件才容忍：
+        #   ① 距首次候选不超过 confirm_gap_s（默认 1.5 s），避免把两段无关抖动拼起来；
+        #   ② 容忍过的空窗数 < confirm_gap_windows（默认 1）；
+        #   ③ 这一窗车体没有明显往前走（否则说明已经恢复，不该再算打滑）。
+        first = self.first_slip_at if self.first_slip_at is not None else now
+        within = (now - first) <= self.p['confirm_gap_s'] + 1e-9
+        moving = float(verdict.get('move_m') or 0.0) >= self.p['confirm_clear_move_m']
+        if (within and not moving
+                and self.slip_gaps < int(self.p['confirm_gap_windows'])):
+            self.slip_gaps += 1
+            return self._idle('confirming（容忍空窗 %d/%d）'
+                              % (self.slip_gaps, int(self.p['confirm_gap_windows'])))
+        # 否则退回 NORMAL，但保留类型供日志
         self.state = NORMAL
         self.slip_count = 0
+        self.slip_gaps = 0
         return self._idle('dropped')
 
     def _step_check(self, now, verdict):

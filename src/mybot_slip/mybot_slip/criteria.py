@@ -121,6 +121,9 @@ def evaluate(win, params=None, fit=None):
         return out
 
     denc = win.get('denc') or 0.0
+    # 这个窗车体自己走了多少（编码器口径）：状态机用它区分"明显在往前走的干净窗"
+    # 和"停着/抖了一下"的空白窗——只有后者才允许在确认期被容忍。
+    out['move_m'] = abs(denc)
     dtheta_enc = win.get('dtheta_enc') or 0.0
     dtheta_imu = win.get('dtheta_imu')
     dt = win.get('dt') or p.get('window_s', 0.3)
