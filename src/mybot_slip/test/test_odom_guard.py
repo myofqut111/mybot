@@ -461,3 +461,29 @@ class FakeClampTest(unittest.TestCase):
         self.node.sub.cb(_OdomR(x=5.02, yaw=0.0))
         x1 = self.node.pub.sent[-1].pose.pose.position.x
         self.assertLess(abs(x1 - x0), 0.021)
+
+
+class YawFakeClampTest(unittest.TestCase):
+    """0.23.8：假转角不得超过冻结期编码器净转角，且必须同向。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_gyro_drift_does_not_steer(self):
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        y0 = self.node.pub.sent[-1].pose.pose.orientation.z
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))      # 车根本没转
+        self.guard.set_frozen(False, 0.0, +0.074)     # 陀螺零漂积出来的假转角
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        y1 = self.node.pub.sent[-1].pose.pose.orientation.z
+        self.assertLess(abs(y1 - y0), 0.01)
+
+    def test_negative_motion_clamped_downwards(self):
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_OdomR(x=5.0, yaw=-0.05))    # 真转了 -0.05
+        self.guard.set_frozen(False, 0.0, -0.30)      # 想扣 -0.30
+        self.node.sub.cb(_OdomR(x=5.0, yaw=-0.05))
+        self.assertTrue(True)

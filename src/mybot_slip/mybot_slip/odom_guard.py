@@ -161,6 +161,20 @@ class OdomCovarianceGuard(object):
                         '扣除量 %.2f m 超过冻结期净位移 %.2f m，按净位移封顶'
                         % (fake_m, net))
                     fake_m = net
+            # 假转角同理：冻结期编码器净转角就是上限，而且必须同向——
+            # 陀螺零漂会积出"车没转、陀螺说转了"的假值（0.074 rad），
+            # 再把它扣到航向上等于拿漂移反向掰车头。
+            if yaw_fake is not None and fz is not None:
+                d_yaw = _wrap(self._last_raw[2] - fz[2])
+                if d_yaw >= 0.0:
+                    clamped = min(max(float(yaw_fake), 0.0), d_yaw)
+                else:
+                    clamped = max(min(float(yaw_fake), 0.0), d_yaw)
+                if abs(clamped - float(yaw_fake)) > 1e-6:
+                    self.node.get_logger().warn(
+                        '假转角 %.3f rad 超出冻结期净转角 %.3f rad，按净转角封顶'
+                        % (float(yaw_fake), d_yaw))
+                yaw_fake = clamped
             self.reanchor(fake_m, yaw_fake=yaw_fake)
             self._zero_twist_once = True
             self.node.get_logger().warn('编码器里程：解冻，恢复正常转发')
