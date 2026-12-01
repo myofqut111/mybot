@@ -77,12 +77,23 @@ def generate_launch_description():
         if want_slip in ('1', 'true', 'yes', 'on'):
             args['cmd_vel_topic'] = '/cmd_vel_nav'
             # 方案 §4：EKF 改吃协方差守门后的那一路（同一数据，打滑时降权）
-            args['ekf_odom_topic'] = '/odom_guarded'
+            ekf_topic = LaunchConfiguration('ekf_odom_topic').perform(context).strip()
+            args['ekf_odom_topic'] = ('/odom_guarded' if ekf_topic in ('', 'auto')
+                                      else ekf_topic)
             # 《补充说明》§3：建图只吃可信激光，S1/S3/S4 时由 slip 停止转发
             args['slam_scan_topic'] = '/scan_safe'
             # TF 归属：改由 slip 的协方差守门发 odom→base_link（冻结时位姿不动），
             # EKF 自己必须闭嘴，否则两个广播者打架、RViz 位姿来回跳。
-            args['ekf_publish_tf'] = 'false'
+            tf_owner = LaunchConfiguration('ekf_publish_tf').perform(context).strip()
+            args['ekf_publish_tf'] = 'true' if tf_owner == 'true' else 'false'
+        else:
+            # 不开 slip 时也允许显式覆盖，方便单独调试 EKF 的输入
+            ekf_topic = LaunchConfiguration('ekf_odom_topic').perform(context).strip()
+            if ekf_topic not in ('', 'auto'):
+                args['ekf_odom_topic'] = ekf_topic
+            tf_owner = LaunchConfiguration('ekf_publish_tf').perform(context).strip()
+            if tf_owner in ('true', 'false'):
+                args['ekf_publish_tf'] = tf_owner
         return [_launch_of('mybot_navigation', 'navigation.launch.py', args,
                            condition=IfCondition(nav))]
 
@@ -147,6 +158,15 @@ def generate_launch_description():
                               description='slam 模式的参数文件，留空用包内默认'),
         DeclareLaunchArgument('with_slip', default_value='false',
                               description='是否开打滑检测+恢复（会接管 /cmd_vel 做仲裁）'),
+        # 手动兜底：with_slip 打开时会自动把 EKF 的 odom0 指到 /odom_guarded，
+        # 但历史上有过"命令行明明带了 with_slip、EKF 仍然订阅 /odom"的情况
+        # （1841 那轮，保护全程空转）。这两个参数留给用户显式覆盖，默认 auto。
+        DeclareLaunchArgument('ekf_odom_topic', default_value='auto',
+                              description='EKF 的 odom0 输入；auto = 按 with_slip 自动选'
+                                          '（开 slip 用 /odom_guarded，否则 /odom）'),
+        DeclareLaunchArgument('ekf_publish_tf', default_value='auto',
+                              description='EKF 是否自己发 odom→base_link；auto = 开 slip 时'
+                                          '交给 slip 的守门节点发（false），否则 true'),
         DeclareLaunchArgument('scan_topic', default_value='/scan',
                               description='打滑检测用的激光话题'),
         DeclareLaunchArgument('scan_match', default_value='true',
