@@ -308,3 +308,29 @@ class ConfirmGapTest(unittest.TestCase):
         out = m.step(0.4, self._clean(0.25))  # 车明显在往前走
         self.assertEqual(m.state, st.NORMAL)
         self.assertEqual(out['reason'], 'dropped')
+
+
+class WarmupKeepsStateTest(unittest.TestCase):
+    """0.23.3：warmup/无效窗不能把恢复链路推成 failed。"""
+
+    def _bad(self):
+        return {'slip': False, 'type': None, 'usable': False,
+                'reasons': ['warmup'], 'ratios': {}, 'detail': {}, 'move_m': 0.0}
+
+    def test_check_survives_warmup(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))   # → recovery
+        # 动作没人执行，超时后进 CHECK
+        m.step(10.0, verdict())
+        for i in range(6):
+            m.step(10.4 + i * 0.4, self._bad())
+        self.assertNotEqual(m.state, st.FAILED)
+
+    def test_slip_survives_warmup(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        out = m.step(0.4, self._bad())
+        self.assertEqual(m.state, st.SLIP)
+        self.assertEqual(m.slip_count, 1)          # 计数没有被无效窗重置
+        self.assertIn('窗口不可用', out['reason'])

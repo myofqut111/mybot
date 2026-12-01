@@ -120,6 +120,17 @@ class SlipStateMachine(object):
         if self.cooldown_until and now < self.cooldown_until:
             return self._idle('cooldown')
 
+        # 窗口不可用（warmup / 样本不足）不能推进状态：
+        # 恢复动作会翻转速度符号，必然触发 warmup；以前这些"无信息"的窗被当成
+        # "不干净"，CHECK 的计数停在原地、3 s 后直接判 failed（实测 52.6 s 进
+        # 恢复、53.0 s 开始 warmup、56.0 s 就 failed(warmup)）。
+        # 前进打滑与堵转叠加时尤其明显：动作一发出就 warmup，状态机立刻崩掉，
+        # 执行器还在跑，位姿就没人管了。
+        if (verdict.get('usable') is False
+                and self.state in (SLIP, RECOVERY, CHECK)):
+            why = (verdict.get('reasons') or ['窗口无效'])[0][:14]
+            return self._idle('窗口不可用（%s），保持现状' % why)
+
         if self.state == FAILED:
             # 方案 §9.6：FAILED 要上层 reset/人工复位（静止 2 s + 冷却 5 s）。
             # auto_reset_failed=True 时退回"冷却结束自动复位"的老行为，方便调试。
