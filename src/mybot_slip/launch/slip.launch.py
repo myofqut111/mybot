@@ -33,6 +33,7 @@ def _nodes(context):
     map_scan = LaunchConfiguration('map_scan_topic').perform(context)
     laser_gate = _bool(LaunchConfiguration('map_gate_use_laser').perform(context))
     gate_delay = float(LaunchConfiguration('gate_delay_s').perform(context))
+    guard_tf = _bool(LaunchConfiguration('odom_guard_publish_tf').perform(context))
 
     # 开了仲裁：执行器不能直接发 /cmd_vel，改发 /cmd_vel_slip 交给仲裁节点
     executor_cmd = '/cmd_vel_slip' if mux else cmd
@@ -58,6 +59,8 @@ def _nodes(context):
                 'map_gate_use_laser': laser_gate,
                 # 延迟门控：扫描先压 gate_delay_s 再交 slam，等窗口判决出来
                 'gate_delay_s': gate_delay,
+                # 由守门节点接管 odom→base_link（开启时 EKF 的 publish_tf 必须关）
+                'odom_guard_publish_tf': guard_tf,
             }],
         ),
         Node(
@@ -126,5 +129,9 @@ def generate_launch_description():
             'map_gate_use_laser', default_value='true',
             description='方案 §6：轮速与激光速度矛盾（或激光不可用）时也暂停写图；'
                         '排查时可关掉，只保留打滑门控'),
+        DeclareLaunchArgument(
+            'odom_guard_publish_tf', default_value='false',
+            description='由协方差守门节点广播 odom→base_link（冻结时位姿不动）；'
+                        '开启时必须同时给 EKF 传 publish_tf:=false，否则两个广播者打架'),
     ]
     return LaunchDescription(args + [OpaqueFunction(function=_nodes)])

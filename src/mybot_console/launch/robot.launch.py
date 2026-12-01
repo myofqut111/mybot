@@ -80,6 +80,9 @@ def generate_launch_description():
             args['ekf_odom_topic'] = '/odom_guarded'
             # 《补充说明》§3：建图只吃可信激光，S1/S3/S4 时由 slip 停止转发
             args['slam_scan_topic'] = '/scan_safe'
+            # TF 归属：改由 slip 的协方差守门发 odom→base_link（冻结时位姿不动），
+            # EKF 自己必须闭嘴，否则两个广播者打架、RViz 位姿来回跳。
+            args['ekf_publish_tf'] = 'false'
         return [_launch_of('mybot_navigation', 'navigation.launch.py', args,
                            condition=IfCondition(nav))]
 
@@ -97,10 +100,12 @@ def generate_launch_description():
     )
 
     # 打滑检测 + 恢复（含速度仲裁）。默认不开，开了才接管 /cmd_vel。
+    # 同时由它的协方差守门接管 odom→base_link（配合上面的 ekf_publish_tf:=false）。
     slip = _launch_of(
         'mybot_slip', 'slip.launch.py',
         {'recovery': 'true', 'with_mux': 'true',
-         'scan_topic': scan_topic, 'nav_topic': '/cmd_vel_nav'},
+         'scan_topic': scan_topic, 'nav_topic': '/cmd_vel_nav',
+         'odom_guard_publish_tf': 'true'},
         condition=IfCondition(with_slip),
     )
 

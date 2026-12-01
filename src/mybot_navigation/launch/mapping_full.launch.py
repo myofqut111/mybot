@@ -43,13 +43,18 @@ def generate_launch_description():
     #    /odom_guarded，才能让协方差降权与冻结生效——原来这里直连 /odom，
     #    整个防护是空转的。
     ekf_odom_topic = LaunchConfiguration('ekf_odom_topic')
+    # TF 归属：接 slip 的协方差守门时，odom→base_link 由守门节点发，
+    # 这里必须传 ekf_publish_tf:=false，否则两个广播者打架。
+    ekf_publish_tf = LaunchConfiguration('ekf_publish_tf')
     ekf_node = Node(
         package='robot_localization',
         executable='ekf_node',
         name='ekf_filter_node',
         output='both',
         parameters=[os.path.join(nav_share, 'config', 'ekf.yaml'),
-                    {'odom0': ekf_odom_topic}])
+                    {'odom0': ekf_odom_topic,
+                     'publish_tf': ParameterValue(ekf_publish_tf,
+                                                  value_type=bool)}])
 
     # 3) slam_toolbox 在线异步建图：发 map -> odom TF 和 /map
     #    自定义配置钉死 base_frame=base_link，并加强回环/更信激光。
@@ -99,6 +104,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'ekf_odom_topic', default_value='/odom',
             description='EKF 的 odom0 输入；接 slip 守卫时传 /odom_guarded'),
+        DeclareLaunchArgument(
+            'ekf_publish_tf', default_value='true',
+            description='EKF 自己发 odom→base_link；交给 slip 守门节点发时必须传 false'),
         DeclareLaunchArgument(
             'slam_scan_topic', default_value='/scan_filtered',
             description='slam 订阅的扫描；接 slip 建图门控时传 /scan_safe'),

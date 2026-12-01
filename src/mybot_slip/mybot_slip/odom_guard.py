@@ -36,6 +36,9 @@ DEFAULTS = {
     'min_yaw_var': 1e-4,
     # 解冻跳变自检容差：实际跳变与"原始净位移 − 扣除"差超过这么多才报错
     'jump_check_tol': 0.05,
+    # 由本节点广播 odom → base_link（开启时 launch 必须同时把 EKF 的
+    # publish_tf 关掉，否则两个广播者打架、RViz 里位姿会来回跳）
+    'publish_tf': False,
 }
 
 
@@ -76,6 +79,18 @@ class OdomCovarianceGuard(object):
             Odometry, p['out_topic'], QoSProfile(depth=20))
         node.create_subscription(Odometry, p['in_topic'], self._on_odom,
                                  QoSProfile(depth=20))
+        # 可选：由本节点发 odom → base_link。
+        # 冻结时位姿不动、解冻跳一次，RViz/slam/nav2 看到的就是"可信位姿"，
+        # 不会出现"检测器说冻住了、TF 却在动"的两套说法。
+        self._tf_pub = None
+        self._tf_cls = None
+        if bool(p.get('publish_tf')):
+            from geometry_msgs.msg import TransformStamped
+            from tf2_ros import TransformBroadcaster
+            self._tf_cls = TransformStamped
+            self._tf_pub = TransformBroadcaster(node)
+            node.get_logger().info(
+                '协方差守门：由本节点广播 odom→base_link（EKF 的 publish_tf 必须为 false）')
 
     # ---------- 状态 ----------
 
@@ -295,6 +310,26 @@ class OdomCovarianceGuard(object):
             self._inflate(out)
         self._pub.publish(out)
         self.published += 1
+        self._broadcast_tf(out)
+
+    def _broadcast_tf(self, out):
+        """把刚发布的位姿广播成 odom → base_link（沿用消息自带的 stamp）。"""
+        if self._tf_pub is None or self._tf_cls is None:
+            return
+        try:
+            tf = self._tf_cls()
+            tf.header.stamp = out.header.stamp
+            tf.header.frame_id = out.header.frame_id or 'odom'
+            tf.child_frame_id = out.child_frame_id or 'base_link'
+            pose = out.pose.pose
+            tf.transform.translation.x = float(pose.position.x)
+            tf.transform.translation.y = float(pose.position.y)
+            tf.transform.translation.z = float(pose.position.z)
+            tf.transform.rotation = pose.orientation
+            self._tf_pub.sendTransform(tf)
+        except Exception as exc:                      # noqa: BLE001
+            self.node.get_logger().warn('广播 odom→base_link 失败：%s' % exc,
+                                        throttle_duration_sec=10.0)
 
     def _map_pose(self, raw):
         """raw → guarded 的二维刚体映射（位置与航向同一套变换）。"""

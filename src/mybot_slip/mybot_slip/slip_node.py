@@ -123,6 +123,8 @@ class SlipNode(Node):
         self.declare_parameter('set_pose_timeout_s', 0.25)
         self.declare_parameter('fit_residual_scale', 0.05)
         self.declare_parameter('odom_guard_out', '/odom_guarded')
+        # 由守门节点接管 odom→base_link（开启时 EKF 的 publish_tf 必须关掉）
+        self.declare_parameter('odom_guard_publish_tf', False)
         self.declare_parameter('covariance_position_factor', 100.0)
         self.declare_parameter('covariance_yaw_factor', 100.0)
         # 方案 §6：位姿校验与重定位（用 EKF 输出，两种定位模式下都有）
@@ -337,6 +339,7 @@ class SlipNode(Node):
                 self.odom_guard = OdomCovarianceGuard(
                     self,
                     {'out_topic': gp('odom_guard_out').value,
+                     'publish_tf': bool(gp('odom_guard_publish_tf').value),
                      'position_factor': float(gp('covariance_position_factor').value),
                      'yaw_factor': float(gp('covariance_yaw_factor').value)})
             except Exception as exc:                  # noqa: BLE001
