@@ -1032,6 +1032,8 @@ class SlipNode(Node):
                 else:
                     fake = None
                     yaw_fake = None
+                    d_odom = 0.0
+                    d_laser = 0.0
                     if snap is not None:
                         d_odom = max(0.0, self._odom_dist - snap[0])
                         d_laser = max(0.0, self._laser_dist - snap[1])
@@ -1047,7 +1049,10 @@ class SlipNode(Node):
                             reason = '编码器 %.2f m − 激光 %.2f m' % (d_odom, d_laser)
                         self.get_logger().info(
                             '解冻扣除判定：%s → 假位移 %.2f m / 假转角 %.3f rad'
-                            % (reason, fake, float(yaw_fake or 0.0)))
+                            '（里程计路程 %.3f m，激光累加 %.3f m，冻结 %.1f s）'
+                            % (reason, fake, float(yaw_fake or 0.0),
+                               d_odom, d_laser,
+                               (now - self._freeze_since) if self._freeze_since else 0.0))
                     self._unfreeze(fake, yaw_fake=yaw_fake)
 
         if conservative:
