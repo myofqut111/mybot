@@ -148,6 +148,19 @@ class OdomCovarianceGuard(object):
                 '编码器里程：冻结（保持最后一帧位姿、速度清零，TF 仍然连续），'
                 '位姿改由 IMU/激光维持')
         else:
+            # 扣除量不能超过冻结期的实际净位移：
+            # 距离累加器（_odom_dist 走的是 |v|·dt 积分）会把"来回蹭"也算进
+            # 去，而重锚只前移了真正的净位移。18:19 那轮因此扣了 0.161 m，
+            # 实际冻结期净位移只有 0.024 m → 位姿被凭空拉了 0.138 m。
+            fz = getattr(self, '_freeze_raw', None)
+            if fake_m is not None and fz is not None:
+                cur = self._last_raw
+                net = math.hypot(cur[0] - fz[0], cur[1] - fz[1])
+                if fake_m > net + 1e-6:
+                    self.node.get_logger().warn(
+                        '扣除量 %.2f m 超过冻结期净位移 %.2f m，按净位移封顶'
+                        % (fake_m, net))
+                    fake_m = net
             self.reanchor(fake_m, yaw_fake=yaw_fake)
             self._zero_twist_once = True
             self.node.get_logger().warn('编码器里程：解冻，恢复正常转发')

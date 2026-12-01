@@ -443,3 +443,21 @@ class YawAnchorNoJumpTest(unittest.TestCase):
         self.guard.set_frozen(False, 0.0, -0.111)
         self.node.sub.cb(_OdomR(x=4.0, yaw=0.0))
         self.assertLess(abs(self.node.pub.sent[-1].pose.pose.position.x - x0), 1e-6)
+
+
+class FakeClampTest(unittest.TestCase):
+    """0.23.7：扣除量不得超过冻结期净位移（18:19 那轮多扣了 0.14 m）。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_fake_clamped_to_net_motion(self):
+        self.node.sub.cb(_OdomR(x=5.0, yaw=0.0))
+        x0 = self.node.pub.sent[-1].pose.pose.position.x
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_OdomR(x=5.02, yaw=0.0))     # 冻结期净位移仅 0.02 m
+        self.guard.set_frozen(False, 0.50)            # 却想扣 0.50 m
+        self.node.sub.cb(_OdomR(x=5.02, yaw=0.0))
+        x1 = self.node.pub.sent[-1].pose.pose.position.x
+        self.assertLess(abs(x1 - x0), 0.021)
