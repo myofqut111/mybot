@@ -12,12 +12,17 @@ from mybot_slip.odom_guard import DEFAULTS, OdomCovarianceGuard, _yaw
 class _Logger(object):
     def __init__(self):
         self.warns = []
+        self.errors = []
+        self.infos = []
 
     def warn(self, text):
         self.warns.append(text)
 
     def info(self, text):
-        pass
+        self.infos.append(text)
+
+    def error(self, text):
+        self.errors.append(text)
 
 
 class _Node(object):

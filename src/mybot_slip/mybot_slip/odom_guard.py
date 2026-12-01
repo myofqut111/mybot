@@ -34,6 +34,8 @@ DEFAULTS = {
     # 原来的协方差若是 0（很多底盘不发），放大 0 还是 0，给个下限
     'min_position_var': 1e-4,
     'min_yaw_var': 1e-4,
+    # 解冻跳变自检容差：实际跳变与"原始净位移 − 扣除"差超过这么多才报错
+    'jump_check_tol': 0.05,
 }
 
 
@@ -64,6 +66,7 @@ class OdomCovarianceGuard(object):
         self.last_jump_m = 0.0
         self.last_jump_yaw = 0.0
         self.last_jump_at = 0.0
+        self._jump_check = None
         self.published = 0
         self.frozen_frames = 0
         # ROS 消息类型延迟导入：单测（不 source ROS）也能验证算术
@@ -196,7 +199,46 @@ class OdomCovarianceGuard(object):
             changed = True
         if changed:
             self.last_jump_at = time.monotonic()
+            self._arm_jump_check(fake)
         return changed
+
+    def _arm_jump_check(self, fake):
+        """解冻后第一帧要自检：实际放出多少位移，是否等于"原始净位移 − 扣除"。
+
+        恢复期车真的倒退过（例如 0.26 m）时，解冻那一帧本来就会把这段真实
+        位移一起放出来——那**不是** bug。只有"实际跳变"与
+        `raw_delta − fake` 对不上，才说明基准算错或重复扣了。
+        """
+        if self._freeze_raw is None or self._last_raw is None:
+            return
+        if self._last_pose is None:
+            return
+        d = _rot(self._last_raw[0] - self._freeze_raw[0],
+                 self._last_raw[1] - self._freeze_raw[1],
+                 -self._freeze_raw[2])
+        self._jump_check = {
+            'held': (self._last_pose.position.x, self._last_pose.position.y),
+            'raw_delta': span_of(d),
+            'fake': float(fake),
+            'expected': float(d[0] - fake),
+        }
+
+    def _check_jump(self, gx, gy):
+        """解冻首帧自检：打印 实际跳变 / 冻结期原始净位移 / 扣除，对不上才报错。"""
+        chk = getattr(self, '_jump_check', None)
+        if not chk:
+            return
+        self._jump_check = None
+        held = chk['held']
+        actual = math.hypot(gx - held[0], gy - held[1])
+        expected = chk['expected']
+        err = actual - abs(expected) if expected < 0 else actual - expected
+        text = ('解冻跳变自检：实际 %.3f m ｜ 冻结期原始净位移 %.3f m ｜ 扣除 %.3f m '
+                '｜ 误差 %.3f m' % (actual, chk['raw_delta'], chk['fake'], err))
+        if abs(err) > float(self.p.get('jump_check_tol', 0.05)):
+            self.node.get_logger().error(text + '（对不上：基准算错或重复扣除）')
+        else:
+            self.node.get_logger().info(text)
 
     def keep_current(self):
         """接受"当前原始位姿"作为新基准（放弃冻结前那个可能已错的位姿）。
@@ -243,6 +285,7 @@ class OdomCovarianceGuard(object):
                 out.twist.twist.linear.y = 0.0
                 out.twist.twist.angular.z = 0.0
             self._last_pose = copy.deepcopy(out.pose.pose)
+            self._check_jump(gx, gy)
         if self._frozen:
             # 冻结时反过来：把"钉住不放"的位姿用**小协方差**送出去。
             # 协方差放大 100 倍会让 EKF 无视这条观测、继续按上一帧速度外推

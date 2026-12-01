@@ -113,6 +113,8 @@ class SlipNode(Node):
         self.declare_parameter('freeze_holdoff_s', 5.0)  # 强制放开后的冷静期，避免立刻又冻
         self.declare_parameter('refit_on_release', True)   # 解冻时用参考帧重配准直接校正位姿
         self.declare_parameter('refit_quality_min', 0.55)
+        # 参考帧最长寿命：超过就放弃重配准（车被顶着蹭十几秒，视野早换了）
+        self.declare_parameter('refit_max_age_s', 8.0)
         self.declare_parameter('refit_inliers_min', 30)
         self.declare_parameter('set_pose_service', '/set_pose')
         # 重配准多初值扫描范围（rad）：陀螺积分漂移通常 <0.1，取 0.15 覆盖
@@ -349,6 +351,8 @@ class SlipNode(Node):
         self._freeze_holdoff_until = 0.0
         self._ref_scan = None
         self._ref_pose = None
+        self._ref_time = None
+        self._refit_stale = False
         self._ref_yaw_int = 0.0
         self._last_scan = None
         self._set_pose_cli = None
@@ -999,6 +1003,10 @@ class SlipNode(Node):
                     # 之间来回拉扯。
                     self._ref_scan = None
                     self._ref_pose = None
+                elif getattr(self, '_refit_stale', False):
+                    # 参考帧过期：既不该硬配准，也不该用不准的路程差去"假扣除"。
+                    # 接受当前位姿作新基准，跳变交给 S3 缓冲挡住。
+                    self._unfreeze_stale()
                 else:
                     fake = None
                     yaw_fake = None
@@ -1066,6 +1074,7 @@ class SlipNode(Node):
             self._ref_scan = self._last_scan
             self._ref_pose = self._pose
         self._ref_yaw_int = 0.0
+        self._ref_time = self._now()
 
     def _refit_pose(self):
         """解冻时用"参考帧 ↔ 当前帧"重配准，直接把位姿校正到真实位置。
@@ -1073,8 +1082,21 @@ class SlipNode(Node):
         只补 x/y 是不够的：冻结期间车可能后退过、转过向，冻结前 0.4 s 的滑偏
         也还在。这里有特征就直接量"净位移（含航向）"，让 odom 基准与 EKF 位姿
         一起回到真实值，而不是继续在错位姿上积分。
+
+        参考帧太旧（>refit_max_age_s）时直接放弃：车被顶着蹭十几秒，视野早就
+        换了，硬配准只会给个 0.2 的可信度再被拒；这时的正确做法是不扣、接受
+        当前位姿，靠 S3 缓冲把跳变挡在图外。
         """
         if not bool(self.p('refit_on_release')):
+            return False
+        self._refit_stale = False
+        ref_t = getattr(self, '_ref_time', None)
+        max_age = float(self.p('refit_max_age_s'))
+        if ref_t is not None and max_age > 0.0 and (self._now() - ref_t) > max_age:
+            self.get_logger().warn(
+                '参考帧已过期（%.1f s > %.1f s），放弃重配准：不硬配、也不做假扣除'
+                % (self._now() - ref_t, max_age))
+            self._refit_stale = True
             return False
         if self.odom_guard is None or self._ref_scan is None or self._last_scan is None:
             return False
@@ -1167,6 +1189,16 @@ class SlipNode(Node):
         """解冻收尾：锁 S3 缓冲、清一次代价地图（写图与导航要等复检）。"""
         if not realigned and self.odom_guard is not None:
             self.odom_guard.set_frozen(False, fake_m=fake, yaw_fake=yaw_fake)
+        self.trusted.note_release()
+        self._clear_costmaps(quiet=True)
+
+    def _unfreeze_stale(self):
+        """参考帧过期时的解冻：不扣、接受当前位姿，跳变由 S3 缓冲挡在图外。"""
+        self.get_logger().warn(
+            '参考帧过期：接受当前位姿作新基准（跳变在 S3 缓冲内，不进图）')
+        if self.odom_guard is not None:
+            self.odom_guard.set_frozen(False, 0.0)
+            self.odom_guard.keep_current()
         self.trusted.note_release()
         self._clear_costmaps(quiet=True)
 
