@@ -55,8 +55,9 @@ class ConfirmTest(unittest.TestCase):
         m.step(0.0, verdict('LINEAR_SLIP', denc=2.0))
         first = m.step(0.3, verdict('LINEAR_SLIP', denc=2.0))
         self.assertAlmostEqual(first['distance'], 0.12)
-        m.on_action_done(0.6, ok=False)            # 第一次失败 → 第二次
-        second = m.pending_action
+        m.on_action_done(0.6, ok=False)            # 第一次失败 → 先卸力
+        self.assertIsNone(m.pending_action)
+        second = m.step(1.2, verdict('LINEAR_SLIP', denc=2.0))
         self.assertEqual(second['action'], 'back')
         self.assertAlmostEqual(second['distance'], 0.20)
 
@@ -203,6 +204,8 @@ class NoExecutorTest(unittest.TestCase):
         out = m.step(0.3, verdict('LINEAR_SLIP'))
         self.assertEqual(out['action'], 'back')
         out = m.on_action_done(1.0, ok=False, moved=0.0)
+        self.assertEqual(out['action'], 'stop')
+        out = m.step(1.6, verdict('LINEAR_SLIP'))
         self.assertEqual(out['action'], 'back')
         self.assertIn('第 2 次', out['reason'])
         out = m.on_action_done(2.0, ok=False, moved=0.0)
@@ -216,6 +219,8 @@ class NoExecutorTest(unittest.TestCase):
         m.step(0.3, verdict('ANGULAR_SLIP'))
         self.assertEqual(m.pending_action['action'], 'escape')
         out = m.on_action_done(1.0, ok=False, moved=0.0)
+        self.assertEqual(out['action'], 'stop')
+        out = m.step(1.6, verdict('ANGULAR_SLIP'))
         self.assertEqual(out['action'], 'escape')
         self.assertLess(out['yaw'], 0)      # 反向微转
 
@@ -334,3 +339,21 @@ class WarmupKeepsStateTest(unittest.TestCase):
         self.assertEqual(m.state, st.SLIP)
         self.assertEqual(m.slip_count, 1)          # 计数没有被无效窗重置
         self.assertIn('窗口不可用', out['reason'])
+
+
+class ReleaseAfterFailTest(unittest.TestCase):
+    """0.23.4：动作失败后先松 0.5 s 再试，不连续硬顶。"""
+
+    def test_release_then_retry(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0, 'release_s': 0.5})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))     # → recovery，派 back
+        out = m.on_action_done(2.0, ok=False, moved=0.06)
+        self.assertEqual(out['action'], 'stop')
+        self.assertIn('卸力', out['reason'])
+        self.assertEqual(m.state, st.RECOVERY)
+        # 卸力期内不下发动作
+        self.assertIsNone(m.step(2.2, verdict())['action'])
+        # 卸力结束后补发下一条动作（同类型，第 2 次）
+        out2 = m.step(2.6, verdict())
+        self.assertEqual(out2['action'], 'back')

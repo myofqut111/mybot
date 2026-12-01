@@ -36,6 +36,7 @@ DEFAULTS = {
     'escape_speed': 1.2,
     'inflate_try': 3,          # 第几次恢复时请求调大膨胀
     'max_recovery': 2,         # 方案 §7：一个恢复周期最多试两次
+    'release_s': 0.5,          # 动作失败后先松这么久再试（顶死场景卸力）
     'alternate_after_fail': True,   # 失败后换姿势（后退<->转向）；关掉就重复同一种
     'recovery_cooldown_s': 5.0,   # 方案 §9.6：FAILED 复位后 5 s 冷却
     'auto_reset_failed': True,    # 实测每次顶死都要人工复位太烦：失败后自动复位
@@ -73,6 +74,7 @@ class SlipStateMachine(object):
         self.type = None                 # 当前认定的滑移类型
         self.slip_count = 0
         self.slip_gaps = 0               # 确认期已容忍的空窗数（B 方案）
+        self._release_next = None        # 卸力结束后要补发的动作
         self.clean_count = 0
         self.first_slip_at = None
         self.first_stall_at = None
@@ -169,6 +171,17 @@ class SlipStateMachine(object):
     def _step_recovery(self, now):
         """等执行器回调；没人执行就超时退出，绝不停在这里。"""
         if self.pending_action is None:
+            nxt = self._release_next
+            if nxt is not None:
+                if self.settle_until and now < self.settle_until:
+                    return self._idle('卸力中（松开会再试）')
+                self._release_next = None
+                self.settle_until = 0.0
+                self.pending_action = nxt
+                self.last_action = nxt
+                self.action_deadline = now + max(
+                    float(nxt.get('timeout_s') or 0.0), self.p['action_timeout_s'])
+                return dict(nxt)
             return self._idle('waiting action')
         if self.action_deadline and now > self.action_deadline:
             self.pending_action = None
@@ -220,12 +233,18 @@ class SlipStateMachine(object):
                 return {'action': 'abort', 'reason': '恢复次数用尽'}
             if self.recoveries >= self.p['inflate_try']:
                 self.state = RECOVERY
-                self.pending_action = {'action': 'inflate', 'reason': '连续恢复失败'}
-                self.last_action = self.pending_action
-                return self.pending_action
-            self.pending_action = self._alternate(kind)
-            self.last_action = self.pending_action
-            return self.pending_action
+                nxt = {'action': 'inflate', 'reason': '连续恢复失败'}
+            else:
+                nxt = self._alternate(kind)
+            # 顶死场景：动作失败后先松 0.5 s 再试，别连续硬顶
+            hold = float(self.p.get('release_s', 0.5))
+            self._release_next = nxt
+            self.pending_action = None
+            self.action_deadline = None
+            self.settle_until = now + hold
+            self.last_action = None
+            return {'action': 'stop', 'state': RECOVERY,
+                    'reason': '%s 失败，先卸力 %.1f s 再试' % (kind.get('action'), hold)}
 
         if kind.get('action') == 'back':
             expect = abs(kind.get('distance') or 0.0)
