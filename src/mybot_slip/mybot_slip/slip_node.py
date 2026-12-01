@@ -510,9 +510,17 @@ class SlipNode(Node):
             return False
         if self._now() - getattr(self, '_pose_t', 0.0) > span_s:
             return False
-        dx = float(self._pose[0]) - float(gp[0])
-        dy = float(self._pose[1]) - float(gp[1])
-        dyaw = _wrap_mod(float(self._pose[2]) - float(gp[2]))
+        # _last_pose 存的是 geometry_msgs/Pose（odom_guard 里 deepcopy 的
+        # out.pose.pose），不是 (x, y, yaw) 元组——按字段取，别下标。
+        pos = getattr(gp, 'position', None)
+        if pos is not None:
+            gx, gy = float(pos.x), float(pos.y)
+            gyaw = _yaw_mod(gp.orientation)
+        else:                       # 兼容老测试桩：仍是三元组
+            gx, gy, gyaw = float(gp[0]), float(gp[1]), float(gp[2])
+        dx = float(self._pose[0]) - gx
+        dy = float(self._pose[1]) - gy
+        dyaw = _wrap_mod(float(self._pose[2]) - gyaw)
         ok = (math.hypot(dx, dy) <= dist_m and abs(dyaw) <= dyaw_rad)
         if ok:
             self._track_gate = False
@@ -1199,6 +1207,9 @@ class SlipNode(Node):
         if self.odom_guard is not None:
             self.odom_guard.set_frozen(False, 0.0)
             self.odom_guard.keep_current()
+        # 这条路径没有 /set_pose 把 EKF 拉过去，必须等 filtered 自己追上
+        # /odom_guarded 再恢复写图，否则等于在没对齐的位姿上继续建图。
+        self._track_gate = True
         self.trusted.note_release()
         self._clear_costmaps(quiet=True)
 
