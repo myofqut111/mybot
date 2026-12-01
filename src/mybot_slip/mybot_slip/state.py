@@ -75,6 +75,7 @@ class SlipStateMachine(object):
         self.slip_count = 0
         self.slip_gaps = 0               # 确认期已容忍的空窗数（B 方案）
         self._release_next = None        # 卸力结束后要补发的动作
+        self._stuck_since = None         # 连续无效窗的起点（防冻结锁死）
         self.clean_count = 0
         self.first_slip_at = None
         self.first_stall_at = None
@@ -131,7 +132,25 @@ class SlipStateMachine(object):
         if (verdict.get('usable') is False
                 and self.state in (SLIP, RECOVERY, CHECK)):
             why = (verdict.get('reasons') or ['窗口无效'])[0][:14]
-            return self._idle('窗口不可用（%s），保持现状' % why)
+            # 但不能无限等：所有窗都无效时没有任何判据，等下去只会把冻结锁死
+            # （实测 17:19 那轮 /cmd_vel 全是 0 → 覆盖率 0% → 每窗都无效 →
+            #   状态卡在 recovery 十几分钟，只靠 10 s 参考帧过期解冻一次又被冻回去）
+            self._stuck_since = self._stuck_since or now
+            limit = float(self.p.get('stuck_max_s', 3.0))
+            if now - self._stuck_since <= limit:
+                return self._idle('窗口不可用（%s），保持现状' % why)
+            self._stuck_since = None
+            self.state = NORMAL
+            self.slip_count = 0
+            self.clean_count = 0
+            self.slip_gaps = 0
+            self.pending_action = None
+            self.action_deadline = None
+            self._release_next = None
+            return {'action': 'stop', 'state': NORMAL,
+                    'reason': '窗口持续不可用 %.1f s（%s），放弃本轮并解除冻结'
+                              % (limit, why)}
+        self._stuck_since = None
 
         if self.state == FAILED:
             # 方案 §9.6：FAILED 要上层 reset/人工复位（静止 2 s + 冷却 5 s）。

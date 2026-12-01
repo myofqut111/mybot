@@ -357,3 +357,25 @@ class ReleaseAfterFailTest(unittest.TestCase):
         # 卸力结束后补发下一条动作（同类型，第 2 次）
         out2 = m.step(2.6, verdict())
         self.assertEqual(out2['action'], 'back')
+
+
+class StuckWindowsEscapeTest(unittest.TestCase):
+    """0.23.5：窗口一直无效不能把状态锁死（实测 /cmd_vel 全 0 → 覆盖率 0%）。"""
+
+    def _bad(self):
+        return {'slip': False, 'type': None, 'usable': False,
+                'reasons': ['指令覆盖 0%'], 'ratios': {}, 'detail': {}, 'move_m': 0.0}
+
+    def test_release_after_stuck_max(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0, 'stuck_max_s': 3.0})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))     # → recovery
+        hit = None
+        for i in range(10):
+            out = m.step(0.6 + i * 0.4, self._bad())
+            if out.get('action') == 'stop':
+                hit = out
+                break
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertIsNotNone(hit)
+        self.assertIn('放弃本轮', hit['reason'])
