@@ -969,7 +969,18 @@ class SlipNode(Node):
         # 会形成 "解冻→S3→又冻→放→S3→…" 的反复横跳。
         _holding = bool(getattr(self.trusted, 'holding', False))
         in_buffer = _holding and trusted == 'S3'
-        severe = (((trusted != 'S0') and not in_buffer) or conservative)
+        # 冻结只在"真有滑移证据"时成立：S1（疑似）/S2（确认），或
+        # SENSOR_CONFLICT 且确实在动。S4（无法判定/激光断流）、S3（定位受限）、
+        # FAILED 都不再单独拉冻结——它们只停写图、停导航；否则车停着的时候
+        # 会出现"冻住 → 8 s 参考帧过期解冻 → S4 又冻回去"的死循环
+        # （base_1201_1721：/cmd_vel 全 0 → 窗全无效 → 锁死 recovery）。
+        _win = locals().get('win') or {}
+        _vtype = str((verdict or {}).get('type') or '')
+        _moving = (abs(float(_win.get('cmd_linear') or 0.0)) > 0.02
+                   or abs(float(_win.get('odom_linear') or 0.0)) > 0.02)
+        severe = (trusted in ('S1', 'S2')
+                  or ('SENSOR_CONFLICT' in _vtype and _moving)
+                  or conservative)
         if severe:
             if self._freeze_since is None:
                 self._freeze_since = now

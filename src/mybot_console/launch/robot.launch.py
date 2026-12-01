@@ -149,7 +149,7 @@ def generate_launch_description():
                               description='是否开打滑检测+恢复（会接管 /cmd_vel 做仲裁）'),
         DeclareLaunchArgument('scan_topic', default_value='/scan',
                               description='打滑检测用的激光话题'),
-        DeclareLaunchArgument('scan_match', default_value='false',
+        DeclareLaunchArgument('scan_match', default_value='true',
                               description='是否起激光速度观测 scan_match_odom（EKF 的 odom1；方案 §4）'),
         DeclareLaunchArgument('scan_match_out', default_value='/scan_match/odom',
                               description='激光速度输出话题；灰度第一阶段传 /scan_match/log_only，'
