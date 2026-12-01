@@ -314,7 +314,6 @@ class SlipNode(Node):
         # 方案 §3：激光速度观测（没有这个节点时只是收不到，不影响原有逻辑）
         self.create_subscription(Odometry, gp('scan_match_topic').value,
                                  self._on_scan_match, QoSProfile(depth=10))
-        self.declare_parameter('reset_service', '/slip/reset')
         self.declare_parameter('s4_timeout_s', 10.0)
         # 方案 §9.6：FAILED 要上层复位（静止 2 s + 冷却 5 s 后生效）
         self.declare_parameter('reset_service', '/slip/reset')
