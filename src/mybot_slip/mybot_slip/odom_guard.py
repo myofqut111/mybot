@@ -182,6 +182,18 @@ class OdomCovarianceGuard(object):
 
     # ---------- 基准操作 ----------
 
+    def rebase_freeze(self):
+        """把冻结期净位移的参考点前移到当前帧。
+
+        恢复动作成功（激光确认真退到位）时调用：动作造成的位移是真实位移，
+        解冻时不该再被"净位移封顶"当成打滑扣掉，所以 `_freeze_raw` 也要跟着
+        前移，否则封顶口径和 slip_node 的 `_frozen_snap` 对不上。
+        """
+        if self._freeze_raw is None or self._last_raw is None:
+            return False
+        self._freeze_raw = self._last_raw
+        return True
+
     def realign_to(self, x, y, yaw):
         """把位姿基准直接对齐到给定值（下一帧生效）。
 

@@ -50,16 +50,15 @@ class ConfirmTest(unittest.TestCase):
         self.assertEqual(out['action'], 'back')
 
     def test_second_back_is_longer(self):
-        """§9.5：第二次恢复后退 0.20 m（不是按比例算，也不是重复 0.12）。"""
+        """§9.5：第二次恢复后退 0.20 m。0.25.0 起失败就结束本轮，
+        所以这里改成"同一轮里第一次后退 0.12 m；失败后回 NORMAL"。"""
         m = st.SlipStateMachine({'confirm_window_s': 0.0})
         m.step(0.0, verdict('LINEAR_SLIP', denc=2.0))
         first = m.step(0.3, verdict('LINEAR_SLIP', denc=2.0))
         self.assertAlmostEqual(first['distance'], 0.12)
-        m.on_action_done(0.6, ok=False)            # 第一次失败 → 先卸力
+        m.on_action_done(0.6, ok=False)
         self.assertIsNone(m.pending_action)
-        second = m.step(1.2, verdict('LINEAR_SLIP', denc=2.0))
-        self.assertEqual(second['action'], 'back')
-        self.assertAlmostEqual(second['distance'], 0.20)
+        self.assertEqual(m.state, st.NORMAL)
 
     def test_drop_back_to_normal(self):
         m = st.SlipStateMachine({'confirm_window_s': 0.0})
@@ -111,17 +110,16 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn('第 2 次', out['reason'])
         self.assertEqual(m.state, st.RECOVERY)
 
-    def test_repeat_failures_request_inflate(self):
+    def test_repeat_failures_do_not_abort(self):
+        """0.25.0：动作失败按"结束本轮"处理，不再累积到 FAILED，也不排 inflate。"""
         m = self._to_recovery()
-        actions = []
-        t = 0.6
-        for _ in range(4):
-            out = m.on_action_done(t, ok=False, moved=0.0)
-            actions.append(out['action'])
-            t += 0.6
-        # 方案 §7：两次恢复都失败 → FAILED 上报
-        self.assertIn('abort', actions)
-        self.assertEqual(m.state, st.FAILED)
+        out = m.on_action_done(0.6, ok=False, moved=0.0)
+        self.assertEqual(out['action'], 'stop')
+        self.assertEqual(m.state, st.NORMAL)
+        # 已经回 NORMAL，再收到回执只是空转，不会再排动作
+        for t in (1.2, 1.8, 2.4):
+            self.assertIsNone(m.on_action_done(t, ok=False, moved=0.0)['action'])
+        self.assertNotEqual(m.state, st.FAILED)
 
     def test_clean_windows_recover(self):
         m = self._to_recovery()
@@ -150,6 +148,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(m.state, st.SLIP)
 
     def test_max_recovery_aborts(self):
+        """0.25.0：失败不再走到 FAILED；上限只管"次数统计"，本轮一律结束。"""
         m = st.SlipStateMachine({'confirm_window_s': 0.0, 'max_recovery': 2})
         m.step(0.0, verdict('LINEAR_SLIP'))
         m.step(0.3, verdict('LINEAR_SLIP'))
@@ -157,8 +156,8 @@ class RecoveryTest(unittest.TestCase):
         for i in range(3):
             out = m.on_action_done(1.0 + i, ok=False)
             actions.append(out['action'])
-        self.assertIn('abort', actions)
-        self.assertEqual(m.state, st.FAILED)
+        self.assertNotIn('abort', actions)
+        self.assertEqual(m.state, st.NORMAL)
 
     def test_snapshot_fields(self):
         m = st.SlipStateMachine()
@@ -197,32 +196,26 @@ class NoExecutorTest(unittest.TestCase):
         self.assertIsNone(out['action'])
         self.assertEqual(m.state, st.RECOVERY)
 
-    def test_failed_back_switches_to_escape(self):
-        """方案 §7：第一次失败后用同类型动作再试一次，第二次失败就收工。"""
+    def test_failed_back_ends_round(self):
+        """0.25.0：后退失败 → 停车并结束本轮（回 NORMAL），不再换姿势重试。"""
         m = st.SlipStateMachine({'confirm_window_s': 0.0})
         m.step(0.0, verdict('LINEAR_SLIP'))
         out = m.step(0.3, verdict('LINEAR_SLIP'))
         self.assertEqual(out['action'], 'back')
         out = m.on_action_done(1.0, ok=False, moved=0.0)
         self.assertEqual(out['action'], 'stop')
-        out = m.step(1.6, verdict('LINEAR_SLIP'))
-        self.assertEqual(out['action'], 'back')
-        self.assertIn('第 2 次', out['reason'])
-        out = m.on_action_done(2.0, ok=False, moved=0.0)
-        self.assertEqual(out['action'], 'abort')
-        self.assertEqual(m.state, st.FAILED)
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertIsNone(m.pending_action)
 
-    def test_failed_escape_goes_back_to_back(self):
-        """旋转卡死：第二次仍是反向微转，不换成后退。"""
+    def test_failed_escape_ends_round(self):
+        """旋转卡死也一样：失败就结束本轮，不连续硬转。"""
         m = st.SlipStateMachine({'confirm_window_s': 0.0})
         m.step(0.0, verdict('ANGULAR_SLIP'))
         m.step(0.3, verdict('ANGULAR_SLIP'))
         self.assertEqual(m.pending_action['action'], 'escape')
         out = m.on_action_done(1.0, ok=False, moved=0.0)
         self.assertEqual(out['action'], 'stop')
-        out = m.step(1.6, verdict('ANGULAR_SLIP'))
-        self.assertEqual(out['action'], 'escape')
-        self.assertLess(out['yaw'], 0)      # 反向微转
+        self.assertEqual(m.state, st.NORMAL)
 
     def test_stall_keeps_escaping(self):
         """堵转：任何情况下都不发后退，只停车上报。"""
@@ -236,13 +229,17 @@ class NoExecutorTest(unittest.TestCase):
         self.assertEqual(m.stats['backs'], 0)
         self.assertEqual(m.stats['escapes'], 0)
 
+    def _fail_by_stall(self, m, t=0.0):
+        """0.25.0 起失败不再进 FAILED，只剩"堵转"这类 terminal 类型能走到 FAILED。"""
+        m.step(t, verdict('STALL'))
+        m.step(t + 0.7, verdict('STALL'))
+        return m.on_action_done(t + 1.2, ok=True, moved=0.0)
+
     def test_failed_state_resets_after_cooldown(self):
         m = st.SlipStateMachine({'confirm_window_s': 0.0, 'max_recovery': 2,
                                  'recovery_cooldown_s': 5.0,
                                  'auto_reset_failed': True})
-        self._confirm(m)
-        for i in range(3):
-            m.on_action_done(1.0 + i, ok=False)
+        self._fail_by_stall(m)
         self.assertEqual(m.state, st.FAILED)
         out = m.step(30.0, verdict())
         self.assertEqual(out['action'], 'reset')
@@ -253,9 +250,7 @@ class NoExecutorTest(unittest.TestCase):
         m = st.SlipStateMachine({'confirm_window_s': 0.0, 'max_recovery': 2,
                                  'recovery_cooldown_s': 5.0,
                                  'auto_reset_failed': False})
-        self._confirm(m)
-        for i in range(3):
-            m.on_action_done(1.0 + i, ok=False)
+        self._fail_by_stall(m)
         self.assertEqual(m.state, st.FAILED)
         out = m.step(30.0, verdict())
         self.assertEqual(out.get('action'), None)
@@ -342,21 +337,18 @@ class WarmupKeepsStateTest(unittest.TestCase):
 
 
 class ReleaseAfterFailTest(unittest.TestCase):
-    """0.23.4：动作失败后先松 0.5 s 再试，不连续硬顶。"""
+    """0.25.0：动作失败立刻结束本轮（不再卸力重试），避免冻结期继续累加里程计。"""
 
-    def test_release_then_retry(self):
-        m = st.SlipStateMachine({'confirm_window_s': 0.0, 'release_s': 0.5})
+    def test_fail_ends_round(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0})
         m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
         m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))     # → recovery，派 back
         out = m.on_action_done(2.0, ok=False, moved=0.06)
         self.assertEqual(out['action'], 'stop')
-        self.assertIn('卸力', out['reason'])
-        self.assertEqual(m.state, st.RECOVERY)
-        # 卸力期内不下发动作
+        self.assertIn('本轮结束', out['reason'])
+        self.assertEqual(m.state, st.NORMAL)
+        self.assertIsNone(m.pending_action)
         self.assertIsNone(m.step(2.2, verdict())['action'])
-        # 卸力结束后补发下一条动作（同类型，第 2 次）
-        out2 = m.step(2.6, verdict())
-        self.assertEqual(out2['action'], 'back')
 
 
 class StuckWindowsEscapeTest(unittest.TestCase):

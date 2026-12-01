@@ -109,7 +109,7 @@ class SlipNode(Node):
         self.declare_parameter('nav_action', 'navigate_to_pose')
         # 方案 §4：打滑期间放大编码器里程协方差（SLAM/TF 不中断）
         self.declare_parameter('covariance_guard', True)
-        self.declare_parameter('freeze_max_s', 15.0)   # 冻结最长时长，超过就放开
+        self.declare_parameter('freeze_max_s', 6.0)   # 冻结最长时长，超过就放开
         self.declare_parameter('freeze_holdoff_s', 5.0)  # 强制放开后的冷静期，避免立刻又冻
         self.declare_parameter('refit_on_release', True)   # 解冻时用参考帧重配准直接校正位姿
         self.declare_parameter('refit_quality_min', 0.55)
@@ -1541,6 +1541,16 @@ class SlipNode(Node):
             self.machine.last_action = 'escape'
             return
         self.machine.on_action_done(now, ok, moved=moved)
+        # 动作成功（激光确认真退到位）才把"扣除基准"前移到动作结束时：
+        # 动作造成的位移是真的，解冻时不该再扣它。动作失败/超时说明动作自己
+        # 也在打滑，这一段不能算真实位移，基准保持不动（继续由净位移封顶兜底）。
+        if ok and rep.get('kind') in ('back', 'escape', 'go') and self._frozen_prev:
+            self._frozen_snap = (self._odom_dist, self._laser_dist)
+            if self.odom_guard is not None:
+                self.odom_guard.rebase_freeze()
+            self.get_logger().info(
+                '动作成功：扣除基准前移到动作结束（里程计 %.2f m，激光 %.2f m）'
+                % (self._odom_dist, self._laser_dist))
         # on_action_done 可能已经排了下一个动作（第二次后退 / 换姿势 / inflate），
         # 但状态机在 recovery 里只会回 "waiting action"——这里接住它，
         # 交给下一次 _tick 真正下发（否则会一直挂着，直到超时）。

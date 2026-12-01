@@ -243,27 +243,21 @@ class SlipStateMachine(object):
             return {'action': 'abort', 'reason': '%s，等人工复位'
                     % (kind.get('reason') or '需要人工处理')}
         if not ok:
-            # 动作失败：先用「调大膨胀」再试，次数用尽才放弃
+            # 动作失败：本轮立刻结束，不再"卸力 0.5 s 再试"、也不等
+            # "窗口持续不可用 3 s"。等下去只会让冻结期继续累加里程计，
+            # 解冻时那笔扣除越滚越大（1903 那轮攒到 1.22 m）。
             self.recoveries += 1
-            if self.recoveries > self.p['max_recovery']:
-                self.state = FAILED
-                self.failed_at = now
-                self.stats['failures'] += 1
-                return {'action': 'abort', 'reason': '恢复次数用尽'}
-            if self.recoveries >= self.p['inflate_try']:
-                self.state = RECOVERY
-                nxt = {'action': 'inflate', 'reason': '连续恢复失败'}
-            else:
-                nxt = self._alternate(kind)
-            # 顶死场景：动作失败后先松 0.5 s 再试，别连续硬顶
-            hold = float(self.p.get('release_s', 0.5))
-            self._release_next = nxt
+            self.stats['failures'] += 1
+            self.state = NORMAL
+            self.slip_count = 0
+            self.slip_gaps = 0
             self.pending_action = None
             self.action_deadline = None
-            self.settle_until = now + hold
             self.last_action = None
-            return {'action': 'stop', 'state': RECOVERY,
-                    'reason': '%s 失败，先卸力 %.1f s 再试' % (kind.get('action'), hold)}
+            self._release_next = None
+            return {'action': 'stop', 'state': NORMAL,
+                    'reason': '%s 失败，本轮结束（解冻并重新观察）'
+                              % (kind.get('action'),)}
 
         if kind.get('action') == 'back':
             expect = abs(kind.get('distance') or 0.0)
