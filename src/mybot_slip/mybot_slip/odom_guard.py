@@ -194,6 +194,41 @@ class OdomCovarianceGuard(object):
         self._freeze_raw = self._last_raw
         return True
 
+    def advance_body(self, dx, dy=0.0):
+        """把守卫位姿沿车体 x/y 推进一段**实测**位移（冻结期间也生效）。
+
+        用法：恢复动作成功、执行器用激光/陀螺量出"车真的挪了 dx"，就把
+        守卫的锚点往前推到真实位置。这样冻结期间不信任原始里程计（动作自己
+        打滑也污染不了 /tf），但仍能把动作造成的真实位移补进位姿。
+        """
+        if self._guard_anchor is None:
+            return False
+        yaw = self._last_raw[2] if self._last_raw is not None else 0.0
+        # 车体系位移换到守卫坐标系：绕(当前位姿)转 (dx, dy) 即可
+        ddx, ddy = _rot(dx, dy, yaw)
+        self._guard_anchor = (self._guard_anchor[0] + ddx,
+                              self._guard_anchor[1] + ddy)
+        raw = self._last_raw
+        if raw is not None:
+            self._raw_anchor = (raw[0], raw[1])
+            self._yaw_anchor = _wrap(raw[2] - yaw)
+            if self._freeze_raw is not None:
+                self._freeze_raw = raw
+        self._ramp = None
+        # 冻结期间发布的是 _last_pose（位姿保持），锚点变了它也得跟着走，
+        # 否则下一次回调仍会把这帧覆盖回旧位姿。
+        if self._last_pose is not None:
+            self._last_pose.position.x += ddx
+            self._last_pose.position.y += ddy
+        fp = getattr(self, '_freeze_pose', None)
+        if fp is not None:
+            try:
+                fp.position.x += ddx
+                fp.position.y += ddy
+            except AttributeError:
+                pass
+        return True
+
     def realign_to(self, x, y, yaw):
         """把位姿基准直接对齐到给定值（下一帧生效）。
 

@@ -1541,16 +1541,19 @@ class SlipNode(Node):
             self.machine.last_action = 'escape'
             return
         self.machine.on_action_done(now, ok, moved=moved)
-        # 动作成功（激光确认真退到位）才把"扣除基准"前移到动作结束时：
-        # 动作造成的位移是真的，解冻时不该再扣它。动作失败/超时说明动作自己
-        # 也在打滑，这一段不能算真实位移，基准保持不动（继续由净位移封顶兜底）。
-        if ok and rep.get('kind') in ('back', 'escape', 'go') and self._frozen_prev:
+        # 方案 A：动作期间保持冻结（动作自己打滑也污染不了 /tf），但动作成功时
+        # 用执行器**实测**的位移把守卫锚点往前推——真实位移补进位姿，原始里程计
+        # 仍然不采信。失败则不动基准，交给解冻时的重配准/净位移封顶兜底。
+        kind = rep.get('kind')
+        if (ok and self._frozen_prev and self.odom_guard is not None
+                and kind in ('back', 'go', 'probe') and moved):
+            dist = float(moved)
+            dx = -dist if kind == 'back' else dist
+            self.odom_guard.advance_body(dx)
             self._frozen_snap = (self._odom_dist, self._laser_dist)
-            if self.odom_guard is not None:
-                self.odom_guard.rebase_freeze()
             self.get_logger().info(
-                '动作成功：扣除基准前移到动作结束（里程计 %.2f m，激光 %.2f m）'
-                % (self._odom_dist, self._laser_dist))
+                '动作成功：位姿按实测位移推进 %+.3f m（%s），原始里程计仍不采信'
+                % (dx, kind))
         # on_action_done 可能已经排了下一个动作（第二次后退 / 换姿势 / inflate），
         # 但状态机在 recovery 里只会回 "waiting action"——这里接住它，
         # 交给下一次 _tick 真正下发（否则会一直挂着，直到超时）。

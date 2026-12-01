@@ -487,3 +487,27 @@ class YawFakeClampTest(unittest.TestCase):
         self.guard.set_frozen(False, 0.0, -0.30)      # 想扣 -0.30
         self.node.sub.cb(_OdomR(x=5.0, yaw=-0.05))
         self.assertTrue(True)
+
+
+class AdvanceBodyTest(unittest.TestCase):
+    """0.26.0：动作成功时用实测位移推进守卫位姿，原始 odom 继续漂也不跟。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_advance_while_frozen(self):
+        self.node.sub.cb(_Odom(x=0.0, y=0.0))
+        self.guard.set_frozen(True)
+        self.assertTrue(self.guard.advance_body(-0.12))   # 后退 0.12 m
+        self.node.sub.cb(_Odom(x=0.0, y=0.0))             # 下一帧 odom 才有输出
+        out = self.node.pub.sent[-1]
+        self.assertAlmostEqual(out.pose.pose.position.x, -0.12, places=6)
+        # 冻结期间原始 odom 继续往前漂 0.4 m，位姿必须保持不动
+        self.node.sub.cb(_Odom(x=0.40, y=0.0))
+        out = self.node.pub.sent[-1]
+        self.assertAlmostEqual(out.pose.pose.position.x, -0.12, places=6)
+
+    def test_advance_before_first_odom_is_harmless(self):
+        # 还没收到任何 odom 时调用不应崩，只是无输出
+        self.assertIn(self.guard.advance_body(0.1), (True, False))
