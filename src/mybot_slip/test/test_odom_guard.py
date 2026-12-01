@@ -374,3 +374,37 @@ class OdomGuardKeepCurrentTest(unittest.TestCase):
         node.sub.cb(_Odom(x=5.1, y=4.0, yaw=0.9))     # 之后的增量照常累积
         self.assertAlmostEqual(
             node.pub.sent[-1].pose.pose.position.x, 5.1, places=3)
+
+
+def _OdomR(x=0.0, yaw=0.0, vx=0.0):
+    """位姿用"合法四元数"构造（`_Odom(yaw=)` 里的 w=1 不是有效四元数）。"""
+    m = _Odom(x=x, vx=vx)
+    m.pose.pose.orientation = _Quat(0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+    return m
+
+
+class OdomGuardYawFakeTest(unittest.TestCase):
+    """退回模式（重配准失败）也要扣掉打滑期间凭空转出来的航向。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_yaw_fake_is_subtracted(self):
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.0))
+        self.guard.set_frozen(True)
+        # 冻结期间轮子差分说转了 0.6 rad（其实打滑，车没转）
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.6))
+        self.guard.set_frozen(False, fake_m=0.0, yaw_fake=0.6)
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.6))
+        yaw = _yaw(self.node.pub.sent[-1].pose.pose.orientation)
+        self.assertAlmostEqual(yaw, 0.0, places=3)
+
+    def test_partial_yaw_fake(self):
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.0))
+        self.guard.set_frozen(True)
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.5))
+        self.guard.set_frozen(False, fake_m=0.0, yaw_fake=0.2)
+        self.node.sub.cb(_OdomR(x=1.0, yaw=0.5))
+        yaw = _yaw(self.node.pub.sent[-1].pose.pose.orientation)
+        self.assertAlmostEqual(yaw, 0.3, places=3)

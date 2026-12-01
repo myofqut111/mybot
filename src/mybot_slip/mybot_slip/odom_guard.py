@@ -62,6 +62,7 @@ class OdomCovarianceGuard(object):
         self._ramp = None              # 残余偏移（保证切换瞬间连续）
         self._zero_twist_once = False
         self.last_jump_m = 0.0
+        self.last_jump_yaw = 0.0
         self.last_jump_at = 0.0
         self.published = 0
         self.frozen_frames = 0
@@ -112,11 +113,12 @@ class OdomCovarianceGuard(object):
                self.p['position_factor'], self.p['yaw_factor']))
         return True
 
-    def set_frozen(self, want, fake_m=None):
+    def set_frozen(self, want, fake_m=None, yaw_fake=None):
         """方案 §10 严重档：冻结里程对融合位姿的更新（位姿保持、速度清零）。
 
         `fake_m`：解冻时"应当扣掉多少米"（真打滑的距离），只作用在**本次冻结
         期间新增的原始位移**上，不碰历史基准。
+        `yaw_fake`：解冻时"应当扣掉多少弧度"（旋转打滑凭空转出来的角度）。
         """
         want = bool(want)
         if want == self._frozen:
@@ -128,7 +130,7 @@ class OdomCovarianceGuard(object):
                 '编码器里程：冻结（保持最后一帧位姿、速度清零，TF 仍然连续），'
                 '位姿改由 IMU/激光维持')
         else:
-            self.reanchor(fake_m)
+            self.reanchor(fake_m, yaw_fake=yaw_fake)
             self._zero_twist_once = True
             self.node.get_logger().warn('编码器里程：解冻，恢复正常转发')
         return True
@@ -153,7 +155,7 @@ class OdomCovarianceGuard(object):
         self.last_jump_at = time.monotonic()
         return True
 
-    def reanchor(self, fake_m=None):
+    def reanchor(self, fake_m=None, yaw_fake=None):
         """解冻重锚：把"假位移"从基准里扣掉，且只扣本次冻结期间的量。
 
         做法是把 raw_anchor 沿冻结时的车头方向前移 fake_m 米——等价于
@@ -162,6 +164,10 @@ class OdomCovarianceGuard(object):
 
         `fake_m=None` 表示没有激光判据，按保守处理把冻结期间编码器走过的
         距离全算作假位移（与旧行为一致）。
+
+        `yaw_fake`：冻结期间"编码器航向变化 − 陀螺积分"，也就是**假转角**
+        （旋转打滑/单轮打滑时轮子差分凭空转出来的角度）。给了就从基准里扣掉，
+        否则退回模式会把航向偏差原封不动留下来，解冻后建图照样歪。
         """
         raw = self._last_raw
         if raw is None:
@@ -171,14 +177,26 @@ class OdomCovarianceGuard(object):
             fake = span_of((raw[0] - base[0], raw[1] - base[1]))
         else:
             fake = max(0.0, float(fake_m))
-        if fake <= 0.0:
-            return False
-        vec_raw = _rot(fake, 0.0, base[2])          # 沿冻结时车头方向的位移
-        self._raw_anchor = (self._raw_anchor[0] + vec_raw[0],
-                            self._raw_anchor[1] + vec_raw[1])
-        self.last_jump_m = fake
-        self.last_jump_at = time.monotonic()
-        return True
+        changed = False
+        if fake > 0.0:
+            vec_raw = _rot(fake, 0.0, base[2])      # 沿冻结时车头方向的位移
+            self._raw_anchor = (self._raw_anchor[0] + vec_raw[0],
+                                self._raw_anchor[1] + vec_raw[1])
+            self.last_jump_m = fake
+            changed = True
+        if yaw_fake is not None:
+            # published_yaw = raw_yaw − yaw_anchor：把假转角加进锚点就等于
+            # 让发布航向少转这么多，即扣掉轮子凭空转出来的角度
+            self._yaw_anchor = _wrap(self._yaw_anchor + float(yaw_fake))
+            self.last_jump_yaw = float(yaw_fake)
+            if abs(float(yaw_fake)) > 1e-6:
+                self.node.get_logger().warn(
+                    '编码器里程：扣掉假转角 %.3f rad（轮子差分与陀螺之差）'
+                    % float(yaw_fake))
+            changed = True
+        if changed:
+            self.last_jump_at = time.monotonic()
+        return changed
 
     def keep_current(self):
         """接受"当前原始位姿"作为新基准（放弃冻结前那个可能已错的位姿）。

@@ -33,6 +33,7 @@ from . import refit as refit_mod
 from . import state as state_mod
 from . import windows as windows_mod
 from .odom_guard import _wrap as _wrap_mod
+from .odom_guard import _yaw as _yaw_mod
 from .odom_guard import _set_yaw as _set_yaw_quat
 
 WHEEL_WARN_PERIOD = 10.0
@@ -363,6 +364,14 @@ class SlipNode(Node):
         self._pending_realign = None
         self._realign_deadline = 0.0
         self._set_pose_done = None
+        self._set_pose_ok = None
+        # /set_pose 失败或冻结超时强放开后，要求 EKF 真的跟上新基准才放行写图
+        self._track_gate = False
+        # 冻结期间的原始航向（算假转角用）与陀螺积分起点
+        self._odom_yaw = None
+        self._freeze_odom_yaw = None
+        # 当前还没结算的窗口起点：延迟门控不放行这段的帧
+        self._cur_win_start = 0.0
 
         # 20 Hz 轮询：窗口是 0.3 s，20 Hz 足够不丢边界
         self.create_timer(0.05, self._tick)
@@ -425,6 +434,7 @@ class SlipNode(Node):
         self._odom_hist.append((t, vx, wz))
         _trim_hist(self._odom_hist, t)
         self._odom_dist = self._add_dist('odom', t, vx)
+        self._odom_yaw = _yaw_mod(msg.pose.pose.orientation)
         self.agg.add_odom(t, vx, wz)
 
     def _on_reset_request(self, request, response):
@@ -481,6 +491,31 @@ class SlipNode(Node):
             return False
         return denc < 0.02 and motion < 0.02
 
+    def _pose_tracks(self, dist_m=0.12, dyaw_rad=0.20, span_s=1.0):
+        """融合位姿是否已经跟上守卫输出的位姿（EKF 与新基准一致）。
+
+        只在 /set_pose 失败或冻结超时强放开后才启用（`_track_gate`），
+        平时直接返回 True。两者都是 odom 系下的位姿，可直接比较。
+        """
+        if not getattr(self, '_track_gate', False):
+            return True
+        if self._pose is None or self.odom_guard is None:
+            return False
+        gp = getattr(self.odom_guard, '_last_pose', None)
+        if gp is None:
+            return False
+        if self._now() - getattr(self, '_pose_t', 0.0) > span_s:
+            return False
+        dx = float(self._pose[0]) - float(gp[0])
+        dy = float(self._pose[1]) - float(gp[1])
+        dyaw = _wrap_mod(float(self._pose[2]) - float(gp[2]))
+        ok = (math.hypot(dx, dy) <= dist_m and abs(dyaw) <= dyaw_rad)
+        if ok:
+            self._track_gate = False
+            self.get_logger().info('EKF 已跟上新基准（差 %.3f m / %.3f rad），恢复写图'
+                                   % (math.hypot(dx, dy), dyaw))
+        return ok
+
     def _laser_ok_recent(self, span_s=1.0):
         """激光速度观测最近是否有效（退化的走廊里不能拿它当判官）。"""
         if self._laser_tw is None:
@@ -507,6 +542,7 @@ class SlipNode(Node):
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                          1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self._pose = (px, py, yaw)
+        self._pose_t = self._now()
         # 第一帧融合位姿到了才算"定位就绪"（EKF 收到 odom 之前会一直发 0）
         if not self._pose_seen:
             self._pose_seen = True
@@ -618,8 +654,12 @@ class SlipNode(Node):
         delay = float(self.p('gate_delay_s'))
         if delay <= 0.0:
             return
+        # 还没结算的窗口不能放行：窗口可能被稀疏数据拉到 max_window_s（1.5 s），
+        # 若只按 gate_delay_s 放行，窗口前半段的帧会在结论出来之前就交给 slam。
+        start = float(self._cur_win_start or 0.0)
+        cutoff = (now - delay) if start <= 0.0 else min(now - delay, start)
         due = []
-        while self._scan_buf and self._scan_buf[0][0] <= now - delay:
+        while self._scan_buf and self._scan_buf[0][0] <= cutoff:
             due.append(self._scan_buf.popleft())
         for t, msg in due:
             if not self._map_allowed:
@@ -720,6 +760,8 @@ class SlipNode(Node):
             return
 
         for win in wins:
+            # 这一窗结算完，下一窗从此刻开始：延迟门控只放行"起点早于该时刻"的帧
+            self._cur_win_start = now
             # 方案 §12：IMU 超时 100 ms / 倾斜 >10° 时这一窗不判
             imu_at = self._last_stamps.get('imu')
             win['imu_stale'] = (imu_at is None) or (now - imu_at > self.p('imu_timeout_s'))
@@ -785,10 +827,15 @@ class SlipNode(Node):
             # 重配准挂起（等 /set_pose 应答）期间也不许写图：
             # 位姿马上要跳一次，这一段的扫描画上去就是错位帧。
             reloc_ok = self._pending_realign is None
+            # /set_pose 失败或冻结超时强放开后：EKF 可能还带着旧状态，必须等
+            # filtered 真的跟上 /odom_guarded 才允许继续写图。
+            track_ok = self._pose_tracks()
             self._map_allowed = bool(self.trusted.map_allowed and pose_ok
-                                     and reanchor_ok and reloc_ok)
+                                     and reanchor_ok and reloc_ok and track_ok)
             if not self._map_allowed:
-                if not pose_ok:
+                if not track_ok:
+                    self._map_pause_reason = '等 EKF 跟上新基准（filtered 与 guarded 不平）'
+                elif not pose_ok:
                     self._map_pause_reason = '等第一帧融合位姿'
                 elif not reanchor_ok:
                     self._map_pause_reason = '解冻重锚渐变中'
@@ -919,6 +966,8 @@ class SlipNode(Node):
                         % (now - self._freeze_since))
                 severe = False
                 self._freeze_since = now
+                # 强解冻时位姿十有八九还没对齐：要求 EKF 先跟上新基准再放行写图
+                self._track_gate = True
                 # 放开后先冷静一会儿，别下一秒又冻回去（那是另一种横跳）
                 self._freeze_holdoff_until = now + float(self.p('freeze_holdoff_s'))
         else:
@@ -932,6 +981,7 @@ class SlipNode(Node):
             if severe and not self._frozen_prev:
                 # 进入冻结：记下两条路程的起点（含 S1 那一窗，确认前的假位移也能追回）
                 self._frozen_snap = (self._odom_dist, self._laser_dist)
+                self._freeze_odom_yaw = getattr(self, '_odom_yaw', None)
                 self._frozen_prev = True
                 # 参考帧取"异常窗口起点之前"的那一帧：等到这拍才取，参考帧
                 # 已经含了本窗滑偏，重配准会把错的基准当成真值。
@@ -951,18 +1001,24 @@ class SlipNode(Node):
                     self._ref_pose = None
                 else:
                     fake = None
+                    yaw_fake = None
                     if snap is not None:
                         d_odom = max(0.0, self._odom_dist - snap[0])
                         d_laser = max(0.0, self._laser_dist - snap[1])
                         fake = max(0.0, d_odom - d_laser)
+                        # 假转角 = 编码器航向变化 − 陀螺积分。旋转打滑/单轮打滑
+                        # 时轮子差分凭空转出来的角度，退回模式也必须扣掉，
+                        # 否则航向偏差原封不动留下来，解冻后建图照样歪。
+                        yaw_fake = self._yaw_slip_estimate()
                         if not self._laser_ok_recent():
                             reason = ('没有可用的激光速度观测（未起 scan_match_odom 或已断流），'
                                       '按保守处理扣全部')
                         else:
                             reason = '编码器 %.2f m − 激光 %.2f m' % (d_odom, d_laser)
                         self.get_logger().info(
-                            '解冻扣除判定：%s → 假位移 %.2f m' % (reason, fake))
-                    self._unfreeze(fake)
+                            '解冻扣除判定：%s → 假位移 %.2f m / 假转角 %.3f rad'
+                            % (reason, fake, float(yaw_fake or 0.0)))
+                    self._unfreeze(fake, yaw_fake=yaw_fake)
 
         if conservative:
             # 保守模式：不再自动往前开，停车并上报一次
@@ -1071,6 +1127,7 @@ class SlipNode(Node):
             return
         self._pending_realign = None
         self._realign_deadline = 0.0
+        self._set_pose_ok = bool(self._set_pose_done)
         self._set_pose_done = None
         if self.odom_guard is not None:
             self.odom_guard.realign_to(*pend)
@@ -1084,12 +1141,32 @@ class SlipNode(Node):
         if getattr(self, '_frozen_prev', False):
             self._pending_realign = None
             return
+        if self._set_pose_ok is False:
+            # /set_pose 没成功：位姿基准换了但 EKF 内部状态没重置，接下来几帧
+            # 只能靠 odom0 硬拉。要求 filtered 真的跟上新基准后，才允许写图。
+            self.get_logger().error(
+                'EKF 未确认位姿校正（/set_pose 失败或超时）：先别信位姿，'
+                '等 /odometry/filtered 与 /odom_guarded 对齐后再恢复写图')
+            self._track_gate = True
         self._unfreeze(None, realigned=True)
 
-    def _unfreeze(self, fake, realigned=False):
+    def _yaw_slip_estimate(self):
+        """冻结期间的"假转角"：编码器航向变化 − 陀螺积分。
+
+        陀螺量的是车体真实转动，编码器航向来自左右轮差分；旋转打滑时后者会
+        凭空转出角度。没有陀螺/没有原始航向时返回 None（调用方按不扣处理）。
+        """
+        now_yaw = getattr(self, '_odom_yaw', None)
+        base_yaw = getattr(self, '_freeze_odom_yaw', None)
+        if now_yaw is None or base_yaw is None:
+            return None
+        d_odom = _wrap_mod(now_yaw - base_yaw)
+        return _wrap_mod(d_odom - float(self._ref_yaw_int or 0.0))
+
+    def _unfreeze(self, fake, realigned=False, yaw_fake=None):
         """解冻收尾：锁 S3 缓冲、清一次代价地图（写图与导航要等复检）。"""
         if not realigned and self.odom_guard is not None:
-            self.odom_guard.set_frozen(False, fake_m=fake)
+            self.odom_guard.set_frozen(False, fake_m=fake, yaw_fake=yaw_fake)
         self.trusted.note_release()
         self._clear_costmaps(quiet=True)
 
