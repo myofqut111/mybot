@@ -1546,7 +1546,8 @@ class SlipNode(Node):
         # 仍然不采信。失败则不动基准，交给解冻时的重配准/净位移封顶兜底。
         kind = rep.get('kind')
         if (ok and self._frozen_prev and self.odom_guard is not None
-                and kind in ('back', 'go', 'probe') and moved):
+                and kind in ('back', 'go', 'probe') and moved
+                and int(rep.get('scan_used') or 0) > 0):
             dist = float(moved)
             dx = -dist if kind == 'back' else dist
             self.odom_guard.advance_body(dx)

@@ -200,31 +200,39 @@ class OdomCovarianceGuard(object):
         用法：恢复动作成功、执行器用激光/陀螺量出"车真的挪了 dx"，就把
         守卫的锚点往前推到真实位置。这样冻结期间不信任原始里程计（动作自己
         打滑也污染不了 /tf），但仍能把动作造成的真实位移补进位姿。
+
+        关键：锚点必须跟着**当前发布位姿**走。0.26.0 的第一版只给旧锚点
+        加上 ddx，一旦车已经离原点很远（比如 x=5.0），解冻后 `_map_pose`
+        会把 5 米全丢掉，车瞬间跳回原点附近。0.26.1 修正。
         """
-        if self._guard_anchor is None:
-            return False
-        yaw = self._last_raw[2] if self._last_raw is not None else 0.0
-        # 车体系位移换到守卫坐标系：绕(当前位姿)转 (dx, dy) 即可
-        ddx, ddy = _rot(dx, dy, yaw)
-        self._guard_anchor = (self._guard_anchor[0] + ddx,
-                              self._guard_anchor[1] + ddy)
         raw = self._last_raw
+        # 当前发布位姿（优先取冻结期间保持的那一帧）
+        if self._last_pose is not None:
+            gx = float(self._last_pose.position.x)
+            gy = float(self._last_pose.position.y)
+            gyaw = _yaw(self._last_pose.orientation)
+        elif raw is not None:
+            gx, gy, gyaw = self._map_pose(raw)
+        else:
+            return False
+        ddx, ddy = _rot(dx, dy, gyaw)
+        self._guard_anchor = (gx + ddx, gy + ddy)
         if raw is not None:
+            # 航向基准保留现有校正量：offset = 原始航向 − 守卫航向
             self._raw_anchor = (raw[0], raw[1])
-            self._yaw_anchor = _wrap(raw[2] - yaw)
+            self._yaw_anchor = _wrap(raw[2] - gyaw)
             if self._freeze_raw is not None:
                 self._freeze_raw = raw
         self._ramp = None
-        # 冻结期间发布的是 _last_pose（位姿保持），锚点变了它也得跟着走，
-        # 否则下一次回调仍会把这帧覆盖回旧位姿。
+        # 冻结期间发布的是 _last_pose，锚点变了它必须同步（否则下一帧被覆盖）
         if self._last_pose is not None:
-            self._last_pose.position.x += ddx
-            self._last_pose.position.y += ddy
+            self._last_pose.position.x = gx + ddx
+            self._last_pose.position.y = gy + ddy
         fp = getattr(self, '_freeze_pose', None)
         if fp is not None:
             try:
-                fp.position.x += ddx
-                fp.position.y += ddy
+                fp.position.x = gx + ddx
+                fp.position.y = gy + ddy
             except AttributeError:
                 pass
         return True

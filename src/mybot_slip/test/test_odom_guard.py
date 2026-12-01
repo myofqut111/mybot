@@ -511,3 +511,27 @@ class AdvanceBodyTest(unittest.TestCase):
     def test_advance_before_first_odom_is_harmless(self):
         # 还没收到任何 odom 时调用不应崩，只是无输出
         self.assertIn(self.guard.advance_body(0.1), (True, False))
+
+
+class AdvanceAtOffsetTest(unittest.TestCase):
+    """0.26.1：离原点很远、且航向已校正过时，advance_body 后再解冻不能跳。"""
+
+    def setUp(self):
+        self.node = _Node()
+        self.guard = OdomCovarianceGuard(self.node, {'reanchor_ramp_s': 0.0})
+
+    def test_no_jump_after_unfreeze_at_far_offset(self):
+        self.node.sub.cb(_Odom(x=5.0, y=1.0, yaw=0.4))
+        self.guard.set_frozen(True)
+        self.assertTrue(self.guard.advance_body(-0.12))
+        self.node.sub.cb(_Odom(x=5.0, y=1.0, yaw=0.4))
+        held = self.node.pub.sent[-1].pose.pose.position
+        # 相对原点只挪了 0.12 m（方向由航向决定，这里只校验量级）
+        self.assertAlmostEqual(
+            math.hypot(held.x - 5.0, held.y - 1.0), 0.12, places=4)
+        # 解冻：同一帧 odom 再进来，位姿必须停在原地（不能跳回原点）
+        self.guard.set_frozen(False, 0.0)
+        self.node.sub.cb(_Odom(x=5.0, y=1.0, yaw=0.4))
+        out = self.node.pub.sent[-1].pose.pose.position
+        self.assertAlmostEqual(out.x, held.x, places=4)
+        self.assertAlmostEqual(out.y, held.y, places=4)
