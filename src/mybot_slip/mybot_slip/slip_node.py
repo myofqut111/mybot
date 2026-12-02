@@ -281,6 +281,10 @@ class SlipNode(Node):
         self._suspect_until = 0.0
         self._stamp_offset = 0.0
         self._action_id = 0
+        # 后退顶死判定：一轮里后退实测 < back_min_move 就不再强退（省掉无效顶墙）
+        self._back_blocked_until = 0.0
+        self._back_min_move = float(
+            self.declare_parameter('back_min_move_m', 0.03).value)
         self._last_debug = 0.0
         self._debug_period = float(self.get_parameter('debug_period_s').value)
 
@@ -767,6 +771,15 @@ class SlipNode(Node):
         if self._pending_dispatch is not None:
             act = self._pending_dispatch
             self._pending_dispatch = None
+            kind = act.get('action')
+            if kind == 'back' and now < self._back_blocked_until:
+                # 上一轮后退实际只挪了 <3 cm：车是顶死的，再退只会白顶墙。
+                # 直接停车上报，把"顶住"交给人工/导航处理。
+                self.get_logger().warn(
+                    '后退实测不足 %.2f m，判定顶死：不再强退，停车上报'
+                    % float(self._back_min_move))
+                self.machine.on_action_done(now, False, moved=0.0)
+                act = {'action': 'stop', 'why': '后退顶死，停车上报'}
             self._last_action = act
             self._dispatch(act)
             self.get_logger().warn(
@@ -1558,6 +1571,13 @@ class SlipNode(Node):
             self.machine.last_action = 'escape'
             return
         self.machine.on_action_done(now, ok, moved=moved)
+        if (not ok and rep.get('kind') == 'back'
+                and float(moved or 0.0) < self._back_min_move):
+            # 顶死：这一轮以及接下来的 30 s 不再尝试后退
+            self._back_blocked_until = now + 30.0
+            self.get_logger().warn(
+                '后退只挪了 %.3f m（<%.2f m），判定顶死：本轮不再强退'
+                % (float(moved or 0.0), self._back_min_move))
         # 方案 A：动作期间保持冻结（动作自己打滑也污染不了 /tf），但动作成功时
         # 用执行器**实测**的位移把守卫锚点往前推——真实位移补进位姿，原始里程计
         # 仍然不采信。失败则不动基准，交给解冻时的重配准/净位移封顶兜底。

@@ -67,8 +67,10 @@ ekf_filter_node:
     # 只接 twist 的 vx / vyaw；pose 段不参与（节点发的 pose 协方差是 1e6，等于不用）。
     # 开关 = 有没有起 scan_match_odom 节点；不起就没消息，EKF 行为与原来完全一致。
     odom1: /scan_match/odom
+    # 注意：必须是标准 15 维（x,y,z / roll,pitch,yaw / vx,vy,vz / vroll,vpitch,vyaw / ax,ay,az）。
+    # 之前这里多写了一行全 false（18 维），robot_localization 会按前 15 位解释，
+    # 导致 vx/vyaw 的 true 错位到 vroll/az 上——激光速度实际上从来没进过 EKF。
     odom1_config: [false, false, false,
-                   false, false, false,
                    false, false, false,
                    true,  false, false,    # vx
                    false, false, true,     # vyaw
