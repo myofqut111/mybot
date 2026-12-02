@@ -1554,7 +1554,12 @@ class SlipNode(Node):
         self.get_logger().warn(
             '后退顶死保护期内（还剩 %.0f s）：不再后退，停车上报'
             % (self._back_blocked_until - now))
-        return {'action': 'stop', 'why': '后退顶死，停车上报'}
+        stop_act = {'action': 'stop', 'why': '后退顶死，停车上报'}
+        # 状态机里也得一并改成 stop：否则 1 s 后收到 ok=True/moved=0 的 stop 回执，
+        # on_action_done 仍按 "pending_action=back 且位移不足" 处理，
+        # 会再排一个 escape/inflate。
+        self.machine.pending_action = dict(stop_act)
+        return stop_act
 
     def _on_report(self, msg):
         try:
