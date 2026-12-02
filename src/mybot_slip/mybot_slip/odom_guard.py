@@ -264,8 +264,7 @@ class OdomCovarianceGuard(object):
         if self._last_pose is not None:
             self._last_pose.position.x = float(x)
             self._last_pose.position.y = float(y)
-            self._last_pose.orientation.z = math.sin(float(yaw) * 0.5)
-            self._last_pose.orientation.w = math.cos(float(yaw) * 0.5)
+            _set_yaw(self._last_pose.orientation, float(yaw))
         self.last_jump_m = span_of((raw[0] - x, raw[1] - y))
         self.last_jump_at = time.monotonic()
         return True
