@@ -84,43 +84,70 @@ flowchart LR
 
 ## 两个项目
 
-| | 项目 | 它做什么 | 关键数字 |
-|---|---|---|---|
-| ① | **[自主建图](projects/mapping/)** | 进没建过图的房间，一条命令自己跑完、边跑边建图、收工自动存图 | 已知率 **65.6%** · 孤立障碍 **3.4%** |
-| ② | **[巡检](projects/patrol/)** | 按录好的路线逐点跑、到点识别、断点续跑、跑完出报告 | 15 点 · 4 分 44 秒 · 召回 **1.00** |
+### ① [自主建图](projects/mapping/) —— 没建过图的房间，它自己跑完
 
-两者共用底座：`Nav2 + AMCL/slam + EKF`，以及 **[打滑检测](projects/slip-detection/)** ——
-打滑时不让错误位姿写进地图、不让点位跑偏。
+进一个没建过图的场地，一条命令让它自己探索：按「未探索边界」选目标、逐个跑过去，
+slam_toolbox 边跑边建图，收工自动存 `~/maps/explore_*.pgm`。不需要人遥控，也不需要事先有地图。
 
-```bash
-ros2 launch mybot_mapping mapping.launch.py                                   # ① 自主建图
-ros2 launch mybot_patrol  patrol.launch.py map_yaml_file:=$HOME/maps/maps.yaml # ② 巡检
-```
+最容易被忽视的一点：**建图中途一旦打滑，错误位姿会被直接写进地图**——同一面墙画两遍、
+走廊边缘长出扇形毛刺，后面所有定位都建立在歪掉的地图上。所以这个入口默认把打滑保护一起带起来。
 
-## 两个入口
-
-整套栈按用途分成两个入口包，一条命令各起一套：
-
-| 入口 | 命令 | 起什么 |
+| 指标 | 无保护 | 当前 |
 |---|---|---|
-| 自主建图 | `ros2 launch mybot_mapping mapping.launch.py` | slam_toolbox + Nav2 + 打滑保护 + 自主探索；console 默认关（`with_console:=true` 打开） |
-| 巡检 | `ros2 launch mybot_patrol patrol.launch.py` | amcl + Nav2 + 打滑保护 + 巡检三件套 + 视觉 + 控制台（`console:=false` 关掉） |
-
-两者共用 `navigation / slip / bringup / description / safety`，只是入口不同：
+| 地图已知率 | 40.7% | **65.6%** |
+| 孤立障碍占比（越小越干净） | 40.1% | **3.4%** |
 
 ```bash
-# 自主建图（纯命令行；要网页就加 with_console:=true）
-ros2 launch mybot_mapping mapping.launch.py
-
-# 只建图不探索（手动遥控或 RViz 里发点）
-ros2 launch mybot_mapping mapping.launch.py explore:=false
-
-# 巡检（换地图用 map_yaml_file:=）
-ros2 launch mybot_patrol patrol.launch.py map_yaml_file:=$HOME/maps/maps.yaml
+ros2 launch mybot_mapping mapping.launch.py                    # 建图 + 导航 + 打滑保护 + 自主探索
+ros2 launch mybot_mapping mapping.launch.py with_console:=true # 要网页看画面
+ros2 launch mybot_mapping mapping.launch.py explore:=false     # 只建图，自己遥控走
 ```
 
-探索自带的打滑检测与 `/scan` 门控在 `mapping.launch.py` 里默认关掉，
-统一由 `mybot_slip` 一条链负责，避免两套检测互相打架。
+细节（参数表、探索流程图、三行日志怎么验、边界）：[projects/mapping/](projects/mapping/)
+
+### ② [巡检](projects/patrol/) —— 录一次路线，之后自己跑
+
+遥控走一圈把点位录下来（可标「这里应该有/应该没有」），之后它按路线逐点导航、到点拍一张、
+用检测模型判断「该有的目标还在不在」，跑完出 JSONL + `summary.json` + `summary.txt`。
+支持断点续跑、失败策略（stop/skip/retry）、到点残差复核、期望值基线自动判命中/误报/漏检。
+
+识别什么由三个参数决定，默认示例是灭火器巡检——换成椅子、消防栓、仪表盘不用改代码。
+
+| 指标 | 真机实测 |
+|---|---|
+| 一轮 | 15 个点 · 4 分 44 秒 |
+| 召回 / 精确 | **1.00 / 1.00** |
+| 单点导航 / 检测 | 9.6~21.5 s / 2.0~3.4 s |
+| 模型 | YOLOv8n · mAP50 0.78（负样本把误报 23/43 压到 2/43） |
+
+```bash
+ros2 launch mybot_patrol patrol.launch.py map_yaml_file:=$HOME/maps/maps.yaml
+ros2 launch mybot_patrol patrol.launch.py console:=false        # 纯命令行
+```
+
+细节（功能清单、执行流程图、报告格式、边界）：[projects/patrol/](projects/patrol/)
+
+### 共用底座 · [打滑检测](projects/slip-detection/) —— 不让错误位姿进地图
+
+差速轮打滑时编码器会说谎：轮子在转、车没动，位姿却一路往前跑。
+这套东西在打滑发生时**冻结位姿、挡住扫描写图**，解冻时把已经算错的位移**扣回来**，
+并在每次解冻打一行自检三个数（`实际 / 净位移 / 扣除`，误差应 < 5 cm）。
+
+判据五条并行打分（堵转 / 旋转滑移 / 单轮滑移 / 直行滑移 / 传感器冲突），
+连续 2 个窗口才确认；只判到 1 窗时只冻结、不动作，避免误报把车拽下来。
+
+| 场景 | 结果 |
+|---|---|
+| 真机三次直行打滑 | 位姿纠正误差 **8 / 20 / 24 mm**，地图无重影 |
+| 建图时孤立障碍 | 40.1% → **3.4%** |
+| 顶住箱子 | 退不动就停车上报（`后退顶死`），不硬冲 |
+
+它是两个项目共用的：建图靠它保地图，巡检靠它保点位。
+
+细节（判据表、冻结/扣除/回拉全流程、自检怎么读、边界）：[projects/slip-detection/](projects/slip-detection/)
+
+三个项目主页共用同一个骨架：**解决什么问题 → 怎么跑 → 实测数字 → 怎么验证 → 已知边界**。
+
 
 ## 快速开始
 
