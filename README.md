@@ -82,21 +82,6 @@ flowchart LR
 
 一句话数据流：**点开始巡检 → 取路线 → 逐点导航 → 到点派活 → 判定 → 记一笔 → 跑完判基线、出报告**。
 
-## 两个项目
-
-| | 项目 | 它做什么 | 关键数字 |
-|---|---|---|---|
-| ① | **[自主建图](projects/mapping/)** | 进没建过图的房间，一条命令自己跑完、边跑边建图、收工自动存图 | 已知率 **65.6%** · 孤立障碍 **3.4%** |
-| ② | **[巡检](projects/patrol/)** | 按录好的路线逐点跑、到点识别、断点续跑、跑完出报告 | 15 点 · 4 分 44 秒 · 召回 **1.00** |
-
-两者共用底座：`Nav2 + AMCL/slam + EKF`，以及 **[打滑检测](projects/slip-detection/)** ——
-打滑时不让错误位姿写进地图、不让点位跑偏。
-
-```bash
-ros2 launch mybot_mapping mapping.launch.py                                   # ① 自主建图
-ros2 launch mybot_patrol  patrol.launch.py map_yaml_file:=$HOME/maps/maps.yaml # ② 巡检
-```
-
 ## 两个入口
 
 整套栈按用途分成两个入口包，一条命令各起一套：
