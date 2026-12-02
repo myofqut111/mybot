@@ -166,9 +166,12 @@ def evaluate(win, params=None, fit=None):
          and motion <= p['static_trust_m'])
     scan_trusted = scan_ok and covered and strong
 
-    turning = abs(dtheta_enc) * 2.0 / dt > p['turn_limit_rad'] if dt else False
+    # turning 不依赖车轮：单轮打滑会在编码器差速上造出假转角，再用它判
+    # "是否在转弯"去屏蔽 P1/P3 是循环论证。有 IMU 就用陀螺判。
+    _wz_ref = dtheta_imu if dtheta_imu is not None else dtheta_enc
+    turning = abs(_wz_ref) / dt > p['turn_limit_rad'] if dt else False
     # 方案 §12：转速 > ω_turn 时，阈值按 k_turn 放大（转向时 ICP 误差本来就大）
-    k = p['k_turn'] if dt and abs(dtheta_enc) / dt > p['omega_turn'] else 1.0
+    k = p['k_turn'] if dt and abs(_wz_ref) / dt > p['omega_turn'] else 1.0
     detail['threshold_scale'] = k
 
     ratios = out['ratios']
@@ -178,7 +181,7 @@ def evaluate(win, params=None, fit=None):
     cmd_active = abs(cmd_v) >= p['stall_cmd_linear'] or abs(cmd_w) >= p['stall_cmd_angular']
     if cmd_active and win.get('odom_ok'):
         no_travel = abs(denc) < p['stall_eps_m']
-        no_turn = abs(dtheta_enc) * 2.0 / dt < p['stall_eps_omega']
+        no_turn = abs(_wz_ref) / dt < p['stall_eps_omega']
         if no_travel and no_turn:
             ratios['stall'] = 1.0
             cands.append(('STALL', 1.0, '有指令（v=%.2f w=%.2f）但 odom 位移 %.3fm、转角 %.3frad'
