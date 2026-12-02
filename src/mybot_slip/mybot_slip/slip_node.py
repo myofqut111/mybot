@@ -771,15 +771,7 @@ class SlipNode(Node):
         if self._pending_dispatch is not None:
             act = self._pending_dispatch
             self._pending_dispatch = None
-            kind = act.get('action')
-            if kind == 'back' and now < self._back_blocked_until:
-                # 上一轮后退实际只挪了 <3 cm：车是顶死的，再退只会白顶墙。
-                # 直接停车上报，把"顶住"交给人工/导航处理。
-                self.get_logger().warn(
-                    '后退实测不足 %.2f m，判定顶死：不再强退，停车上报'
-                    % float(self._back_min_move))
-                self.machine.on_action_done(now, False, moved=0.0)
-                act = {'action': 'stop', 'why': '后退顶死，停车上报'}
+            act = self._block_back_if(now, act)
             self._last_action = act
             self._dispatch(act)
             self.get_logger().warn(
@@ -917,6 +909,10 @@ class SlipNode(Node):
                        win.get('t1', 0.0) - win.get('t0', 0.0),
                        {k: round(v, 2) for k, v in (verdict.get('ratios') or {}).items()},
                        ('｜判据 %s' % reasons[0]) if reasons else ''))
+            kind = action.get('action')
+            # 顶死保护：back 在保护期内一律改成停车上报——主循环这条路径
+            # （0.25.0 起动作失败立刻回 NORMAL，新 back 从这里下发）也要拦。
+            action = self._block_back_if(now, action)
             kind = action.get('action')
             if kind in ('back', 'escape', 'inflate', 'stop', 'probe', 'go'):
                 # 只有真的要让车动（或改参数）才发给执行器
@@ -1544,6 +1540,21 @@ class SlipNode(Node):
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False, default=float)
         self.act_pub.publish(msg)
+
+    def _block_back_if(self, now, act):
+        """顶死保护：保护期内不退，改成停车上报。
+
+        两条下发路径（主循环 step() 与 _pending_dispatch）都走这里，
+        避免只拦一处、另一处照发。
+        """
+        if act.get('action') != 'back':
+            return act
+        if now >= self._back_blocked_until:
+            return act
+        self.get_logger().warn(
+            '后退顶死保护期内（还剩 %.0f s）：不再后退，停车上报'
+            % (self._back_blocked_until - now))
+        return {'action': 'stop', 'why': '后退顶死，停车上报'}
 
     def _on_report(self, msg):
         try:
