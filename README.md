@@ -82,6 +82,31 @@ flowchart LR
 
 一句话数据流：**点开始巡检 → 取路线 → 逐点导航 → 到点派活 → 判定 → 记一笔 → 跑完判基线、出报告**。
 
+## 两个入口
+
+整套栈按用途分成两个入口包，一条命令各起一套：
+
+| 入口 | 命令 | 起什么 |
+|---|---|---|
+| 自主建图 | `ros2 launch mybot_mapping mapping.launch.py` | slam_toolbox + Nav2 + 打滑保护 + 自主探索；console 默认关（`with_console:=true` 打开） |
+| 巡检 | `ros2 launch mybot_patrol patrol.launch.py` | amcl + Nav2 + 打滑保护 + 巡检三件套 + 视觉 + 控制台（`console:=false` 关掉） |
+
+两者共用 `navigation / slip / bringup / description / safety`，只是入口不同：
+
+```bash
+# 自主建图（纯命令行；要网页就加 with_console:=true）
+ros2 launch mybot_mapping mapping.launch.py
+
+# 只建图不探索（手动遥控或 RViz 里发点）
+ros2 launch mybot_mapping mapping.launch.py explore:=false
+
+# 巡检（换地图用 map_yaml_file:=）
+ros2 launch mybot_patrol patrol.launch.py map_yaml_file:=$HOME/maps/maps.yaml
+```
+
+探索自带的打滑检测与 `/scan` 门控在 `mapping.launch.py` 里默认关掉，
+统一由 `mybot_slip` 一条链负责，避免两套检测互相打架。
+
 ## 快速开始
 
 ```bash
