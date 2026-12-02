@@ -146,8 +146,6 @@ ros2 launch mybot_patrol patrol.launch.py console:=false        # 纯命令行
 
 细节（判据表、冻结/扣除/回拉全流程、自检怎么读、边界）：[projects/slip-detection/](projects/slip-detection/)
 
-配套学习笔记：[自主建图](docs/学习_自主建图.md) · [打滑检测](docs/学习_打滑检测.md)（原理、判据推导、调参直觉、排障表、自测题）。
-
 三个项目主页共用同一个骨架：**解决什么问题 → 怎么跑 → 实测数字 → 怎么验证 → 已知边界**。
 
 
