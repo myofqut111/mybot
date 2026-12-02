@@ -710,11 +710,17 @@ class SlipNode(Node):
             self._laser_paused = False
             return
         laser, odo = self._laser_tw, self._odom_tw
+        # 打滑没结束时不许因为"没有激光观测"就放开写图：
+        # scan_match 只在 S1+ 发消息，进 recovery 后激光观测天然会断，
+        # 若据此恢复原行为，就会把恢复动作期间的位姿写进地图（真机 1202_1510 现场）。
+        busy = (self.machine.state != 'normal' or self._frozen_prev)
         if (laser is None or odo is None
                 or now - laser[0] > 0.6 or now - odo[0] > 0.6):
             self._laser_ok_n = 0
             self._laser_bad_n = 0
             if self._laser_paused:
+                if busy:
+                    return          # 保持暂停，等状态回到 normal 再放开
                 self._laser_paused = False
                 self.get_logger().info('建图门控：激光观测中断，恢复原行为')
             return
