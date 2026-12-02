@@ -1001,7 +1001,9 @@ class SlipNode(Node):
         _vtype = str((verdict or {}).get('type') or '')
         _moving = (abs(float(_win.get('cmd_linear') or 0.0)) > 0.02
                    or abs(float(_win.get('odom_linear') or 0.0)) > 0.02)
-        severe = (trusted in ('S1', 'S2')
+        locked = getattr(self, '_freeze_lock', False)
+        severe = (locked
+                  or trusted in ('S1', 'S2')
                   or ('SENSOR_CONFLICT' in _vtype and _moving)
                   or conservative)
         if severe:
@@ -1023,7 +1025,7 @@ class SlipNode(Node):
         else:
             self._freeze_since = None
             self._freeze_timeout_warned = False
-        if severe and now < getattr(self, '_freeze_holdoff_until', 0.0):
+        if severe and not locked and now < getattr(self, '_freeze_holdoff_until', 0.0):
             severe = False
 
         if self.odom_guard is not None:
@@ -1052,8 +1054,12 @@ class SlipNode(Node):
                 self._refit_fails = 0 if refit else getattr(self, "_refit_fails", 0) + 1
                 if self._refit_fails >= 2:
                     self._freeze_lock = True
-                    self.get_logger().error("连续 2 次重配准失败：保持冻结，等人工复位 /slip/reset")
-                if refit:
+                    self._frozen_prev = True
+                    self._frozen_snap = snap
+                    self.get_logger().error('连续 2 次重配准失败：保持冻结，等人工复位 /slip/reset')
+                    self._hold_still(now, force=True)
+                    self._cancel_nav_goal()
+                elif refit:
                     # 有特征可用：先保持冻结把新位姿推给 EKF（/set_pose），
                     # 应答回来（或超时）再翻锚解冻——见 _finish_realign()。
                     # 直接 realign_to 会与异步 /set_pose 抢帧，EKF 在旧新位姿
