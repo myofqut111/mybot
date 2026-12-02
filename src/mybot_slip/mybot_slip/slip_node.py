@@ -1617,8 +1617,10 @@ class SlipNode(Node):
             self.machine.last_action = 'escape'
             return
         self.machine.on_action_done(now, ok, moved=moved)
+        target_dist = abs(float((getattr(self, '_last_action', None) or {}).get('distance') or 0.0))
+        limit = max(self._back_min_move, 0.5 * target_dist)
         if (not ok and rep.get('kind') == 'back'
-                and float(moved or 0.0) < self._back_min_move):
+                and float(moved or 0.0) < limit):
             # 顶死：这一轮以及接下来的 30 s 不再尝试后退
             self._back_blocked_until = now + 30.0
             self.get_logger().warn(
