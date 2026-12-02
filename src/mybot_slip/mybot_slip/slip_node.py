@@ -205,6 +205,7 @@ class SlipNode(Node):
         self._dist_last_t = {}
         self._frozen_prev = False
         self._frozen_snap = None   # (odom_dist, laser_dist)
+        self._dist_hist = deque(maxlen=600)   # (t, odom_dist, laser_dist)
         self._laser_hist = collections.deque()
         self._odom_hist = collections.deque()
         self._laser_ok_n = 0
@@ -1023,10 +1024,17 @@ class SlipNode(Node):
             severe = False
 
         if self.odom_guard is not None:
+            self._dist_hist.append((now, self._odom_dist, self._laser_dist))
             self.odom_guard.set_inflated(abnormal)
             if severe and not self._frozen_prev:
-                # 进入冻结：记下两条路程的起点（含 S1 那一窗，确认前的假位移也能追回）
-                self._frozen_snap = (self._odom_dist, self._laser_dist)
+                # 进入冻结：路程起点回溯到"异常窗起点之前"那一帧（确认前的假位移也能追回）
+                snap0 = (self._odom_dist, self._laser_dist)
+                t_lim = self._last_win_t0 if self._last_win_t0 else now
+                for _t, _o, _l in reversed(self._dist_hist):
+                    if _t <= t_lim:
+                        snap0 = (_o, _l)
+                        break
+                self._frozen_snap = snap0
                 self._freeze_odom_yaw = getattr(self, '_odom_yaw', None)
                 self._frozen_prev = True
                 # 参考帧取"异常窗口起点之前"的那一帧：等到这拍才取，参考帧
@@ -1073,7 +1081,7 @@ class SlipNode(Node):
                             % (reason, fake, float(yaw_fake or 0.0),
                                d_odom, d_laser,
                                (now - self._freeze_since) if self._freeze_since else 0.0))
-                    self._unfreeze(fake, yaw_fake=yaw_fake)
+                    self._unfreeze(fake, yaw_fake=yaw_fake, fake_cap=d_odom)
 
         if conservative:
             # 保守模式：不再自动往前开，停车并上报一次
@@ -1246,10 +1254,13 @@ class SlipNode(Node):
         d_odom = _wrap_mod(now_yaw - base_yaw)
         return _wrap_mod(d_odom - float(self._ref_yaw_int or 0.0))
 
-    def _unfreeze(self, fake, realigned=False, yaw_fake=None):
+    def _unfreeze(self, fake, realigned=False, yaw_fake=None, fake_cap=None):
         """解冻收尾：锁 S3 缓冲、清一次代价地图（写图与导航要等复检）。"""
         if not realigned and self.odom_guard is not None:
-            self.odom_guard.set_frozen(False, fake_m=fake, yaw_fake=yaw_fake)
+            self.odom_guard.set_frozen(False, fake_m=fake, yaw_fake=yaw_fake,
+                                       fake_cap=fake_cap)
+            if fake and abs(fake) > 0.01:
+                self._track_gate = True   # 往回拉了，等 EKF 跟上再放行 S0
         self.trusted.note_release()
         self._clear_costmaps(quiet=True)
 

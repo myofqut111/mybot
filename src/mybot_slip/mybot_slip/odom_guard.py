@@ -131,7 +131,7 @@ class OdomCovarianceGuard(object):
                self.p['position_factor'], self.p['yaw_factor']))
         return True
 
-    def set_frozen(self, want, fake_m=None, yaw_fake=None):
+    def set_frozen(self, want, fake_m=None, yaw_fake=None, fake_cap=None):
         """方案 §10 严重档：冻结里程对融合位姿的更新（位姿保持、速度清零）。
 
         `fake_m`：解冻时"应当扣掉多少米"（真打滑的距离），只作用在**本次冻结
@@ -152,8 +152,11 @@ class OdomCovarianceGuard(object):
             # 距离累加器（_odom_dist 走的是 |v|·dt 积分）会把"来回蹭"也算进
             # 去，而重锚只前移了真正的净位移。18:19 那轮因此扣了 0.161 m，
             # 实际冻结期净位移只有 0.024 m → 位姿被凭空拉了 0.138 m。
+            # 例外：调用方明确给了上限（冻结起点回溯到 S1 窗起点时，上限是那段
+            # 编码器累计路程），就按调用方的口径来——否则"确认前已积进去的
+            # 0.13~0.21 m"会被 net 封顶免掉，解冻后位姿依旧是错的。
             fz = getattr(self, '_freeze_raw', None)
-            if fake_m is not None and fz is not None:
+            if fake_m is not None and fz is not None and fake_cap is None:
                 cur = self._last_raw
                 net = math.hypot(cur[0] - fz[0], cur[1] - fz[1])
                 if fake_m > net + 1e-6:
@@ -161,6 +164,12 @@ class OdomCovarianceGuard(object):
                         '扣除量 %.2f m 超过冻结期净位移 %.2f m，按净位移封顶'
                         % (fake_m, net))
                     fake_m = net
+            if fake_m is not None and fake_cap is not None:
+                if fake_m > fake_cap + 1e-6:
+                    self.node.get_logger().warn(
+                        '扣除量 %.2f m 超过本段编码器累计 %.2f m，按累计封顶'
+                        % (fake_m, fake_cap))
+                    fake_m = fake_cap
             # 假转角同理：冻结期编码器净转角就是上限，而且必须同向——
             # 陀螺零漂会积出"车没转、陀螺说转了"的假值（0.074 rad），
             # 再把它扣到航向上等于拿漂移反向掰车头。
