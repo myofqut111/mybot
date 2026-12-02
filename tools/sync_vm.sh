@@ -27,7 +27,8 @@ USER_NAME="${VM_USER:-my}"
 WS="${VM_WS:-/home/$USER_NAME/fishbot_full_ws}"
 PKG_LIST="fishbot_console fishbot_patrol_v2 fishbot_safety fishbot_vision \
 fishbot_patrol_interfaces fishbot_patrol_route_manager fishbot_patrol_task_manager \
-fishbot_navigation fishbot_bringup fishbot_description fishbot_patrol_executor fishbot_explore fishbot_slip"
+fishbot_navigation fishbot_bringup fishbot_description fishbot_patrol_executor fishbot_explore fishbot_slip \
+fishbot_mapping fishbot_patrol"
 
 STAGE="$ROOT/dist_vm"
 TAR="$STAGE/fishbot_src.tar.gz"
