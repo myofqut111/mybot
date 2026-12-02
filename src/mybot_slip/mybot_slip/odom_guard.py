@@ -260,6 +260,12 @@ class OdomCovarianceGuard(object):
         self._yaw_anchor = _wrap(raw[2] - float(yaw))
         self._ramp = None
         self._freeze_raw = None
+        # 冻结/解冻时对外发的就是 _last_pose：不同步刷新它，当场回拉不会反映到 /tf
+        if self._last_pose is not None:
+            self._last_pose.position.x = float(x)
+            self._last_pose.position.y = float(y)
+            self._last_pose.orientation.z = math.sin(float(yaw) * 0.5)
+            self._last_pose.orientation.w = math.cos(float(yaw) * 0.5)
         self.last_jump_m = span_of((raw[0] - x, raw[1] - y))
         self.last_jump_at = time.monotonic()
         return True

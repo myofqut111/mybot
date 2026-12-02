@@ -1045,6 +1045,20 @@ class SlipNode(Node):
                 # 参考帧取"异常窗口起点之前"的那一帧：等到这拍才取，参考帧
                 # 已经含了本窗滑偏，重配准会把错的基准当成真值。
                 self._capture_reference(self._last_win_t0)
+                # 情况 A：S1 窗内的错位移已经进了位姿链，进冻结这一拍当场拉回。
+                # 拉回后 _frozen_snap 从 now 起算，避免解冻时二次扣除。
+                if self._ref_pose is not None:
+                    _gap = (float(getattr(self, "_last_denc", 0.0) or 0.0)
+                            - float((getattr(self, "_last_fit", None) or {}).get("dx") or 0.0))
+                    if _gap > 0.03:
+                        self.odom_guard.realign_to(*self._ref_pose)
+                        self._call_set_pose(self._ref_pose[0], self._ref_pose[1],
+                                            self._ref_pose[2], 1.0)
+                        self._track_gate = True
+                        self._frozen_snap = (self._odom_dist, self._laser_dist)
+                        self.get_logger().warning(
+                            "进冻结当场回拉 %.3f m（编码器 − 激光），已从当前时刻重算扣除起点"
+                            % _gap)
                 self.odom_guard.set_frozen(True)
             elif not severe and self._frozen_prev:
                 self._frozen_prev = False
