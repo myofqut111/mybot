@@ -456,6 +456,8 @@ class SlipNode(Node):
     def _on_reset_request(self, request, response):
         # 复位一律先解冻位姿：冻结是"恢复过程中的临时手段"，不是复位的一部分。
         # 之前 FAILED 时冻结不释放，人看到的就是"复位了还是冻结"，只能重启。
+        self._freeze_lock = False
+        self._refit_fails = 0
         if self.odom_guard is not None and self.odom_guard.frozen:
             # 人工复位前先尝试把位姿拉回真实值（可能人把车搬到别处了）。
             # 成功：交给 _finish_realign 在 /set_pose 应答后解冻；
@@ -1005,7 +1007,8 @@ class SlipNode(Node):
         if severe:
             if self._freeze_since is None:
                 self._freeze_since = now
-            elif now - self._freeze_since > float(self.p('freeze_max_s')):
+            elif (now - self._freeze_since > float(self.p('freeze_max_s'))
+                  and not getattr(self, '_freeze_lock', False)):
                 if not self._freeze_timeout_warned:
                     self._freeze_timeout_warned = True
                     self.get_logger().warn(
@@ -1046,6 +1049,10 @@ class SlipNode(Node):
                 snap = self._frozen_snap
                 self._frozen_snap = None
                 refit = self._refit_pose()
+                self._refit_fails = 0 if refit else getattr(self, "_refit_fails", 0) + 1
+                if self._refit_fails >= 2:
+                    self._freeze_lock = True
+                    self.get_logger().error("连续 2 次重配准失败：保持冻结，等人工复位 /slip/reset")
                 if refit:
                     # 有特征可用：先保持冻结把新位姿推给 EKF（/set_pose），
                     # 应答回来（或超时）再翻锚解冻——见 _finish_realign()。
