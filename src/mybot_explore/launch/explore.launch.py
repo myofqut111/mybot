@@ -26,13 +26,22 @@ def generate_launch_description():
     params = LaunchConfiguration('params_file')
     drive = LaunchConfiguration('drive')
     autostart = LaunchConfiguration('autostart')
+    slip_enabled = LaunchConfiguration('slip_enabled')
+    scan_gate_enabled = LaunchConfiguration('scan_gate_enabled')
 
     node = Node(
         package='mybot_explore',
         executable='explore_node',
         name='explore_node',
         output='both',
-        parameters=[params, {'drive': drive, 'autostart': autostart}],
+        parameters=[params, {
+            'drive': drive,
+            'autostart': autostart,
+            # 和 mybot_slip 一起跑时必须关掉探索自带的打滑/门控，
+            # 否则两套检测、两套 /scan 门控互相打架
+            'slip_enabled': slip_enabled,
+            'scan_gate_enabled': scan_gate_enabled,
+        }],
     )
 
     return LaunchDescription([
@@ -42,5 +51,9 @@ def generate_launch_description():
                               description='true=真的发 NavigateToPose 让车走'),
         DeclareLaunchArgument('autostart', default_value='false',
                               description='true=一起就自动开始，不用调服务'),
+        DeclareLaunchArgument('slip_enabled', default_value='true',
+                              description='探索自带的打滑检测；和 mybot_slip 同跑时传 false'),
+        DeclareLaunchArgument('scan_gate_enabled', default_value='true',
+                              description='探索自带的 /scan 门控；用 mybot_slip 的 /scan_safe 时传 false'),
         node,
     ])

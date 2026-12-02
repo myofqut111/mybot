@@ -107,3 +107,37 @@ class ImportContractTest(unittest.TestCase):
         for name in sorted(used):
             pattern = r'from [\w.]+ import [^\n]*\b%s\b' % name
             self.assertRegex(src, pattern, '用到了 %s 却没有 import' % name)
+
+
+class SlipPauseContractTest(unittest.TestCase):
+    """探索必须能被 slip 的 S2/S3/S4 暂停，且暂停取消不被记成失败。"""
+
+    def test_subscribes_slip_state(self):
+        src = _read()
+        self.assertIn("declare_parameter('slip_state_topic'", src)
+        self.assertIn("declare_parameter('slip_pause_states', 'S2,S3,S4')", src)
+        self.assertIn("self._on_slip_state", src)
+        self.assertIn("def _on_slip_state(self, msg):", src)
+
+    def test_pause_state_excludes_s1(self):
+        """S1 是疑似观察，NAV_ALLOWED 仍放行，不该打断当前 frontier。"""
+        src = _read()
+        self.assertIn("'S2,S3,S4'", src)
+        self.assertNotIn("'S1,S2,S3,S4'", src)
+
+    def test_cancelled_goal_not_counted_as_failure(self):
+        src = _read()
+        body = src.split("def _on_goal_result(self, future):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("_paused_by_slip", body)
+        self.assertIn("不计入失败", body)
+        # 暂停分支必须 return，不能落到底下的 on_navigation_result(False)
+        self.assertLess(body.index("_paused_by_slip"), body.index("on_navigation_result"))
+
+    def test_selection_paused(self):
+        src = _read()
+        body = src.split("def _tick_once(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("if self._paused_by_slip:", body)
+        self.assertIn("self._resume_after", body)
+        self.assertLess(body.index("if self._paused_by_slip:"),
+                        body.index("self._explorer.step("))
+

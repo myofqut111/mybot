@@ -116,6 +116,9 @@ class ExplorerNode(Node):
         self._explorer = explorer_mod.Explorer(self._explorer_params())
         self._goal_handle = None
         self._pending_goal = False
+        # 打滑保护：S2/S3/S4 期间暂停选点，因此被取消的目标不计入失败
+        self._paused_by_slip = False
+        self._resume_after = 0.0
         self._last_signature = None
         self._last_goal = None            # 最近一次下发的目标 (x, y)，写日志用
         self._last_best = None            # 上一次打印的"最佳前沿"，用于日志降噪
@@ -177,6 +180,12 @@ class ExplorerNode(Node):
                                  qos_profile_sensor_data)
         # 打滑判定要知道"命令让车走多快"，跟实际位移对比
         self.create_subscription(Twist, '/cmd_vel', self._on_cmd_vel, 10)
+        # 打滑保护：slip_node 给可信状态，S2/S3/S4 期间暂停探索；S1 只是疑似，不打断
+        self.declare_parameter('slip_state_topic', '/slip/state')
+        self.declare_parameter('slip_pause_states', 'S2,S3,S4')
+        self.create_subscription(
+            String, str(self.get_parameter('slip_state_topic').value),
+            self._on_slip_state, 10)
 
         self._markers = self.create_publisher(
             MarkerArray, str(self.get_parameter('marker_topic').value), 1)
@@ -380,6 +389,13 @@ class ExplorerNode(Node):
                 % self.get_parameter('base_frame').value)
 
         if grid is not None and drive and pose is not None:
+            # 打滑保护：S2/S3/S4 期间不选点，恢复后先等 2 s（让位姿稳定）
+            if self._paused_by_slip:
+                return
+            if self._resume_after and now < self._resume_after:
+                return
+            if self._resume_after and now >= self._resume_after:
+                self._resume_after = 0.0
             cmd = self._explorer.step(grid, (pose[0], pose[1], pose[2]), now)
             if cmd:
                 self._handle(cmd, pose)
@@ -767,6 +783,11 @@ class ExplorerNode(Node):
         ok = (status == 4)                       # GoalStatus.STATUS_SUCCEEDED
         self._goal_handle = None
         self._last_goal = None
+        if self._paused_by_slip:
+            # 这是我们自己为打滑保护取消的，不能算 target 失败
+            self.get_logger().info(
+                '导航结束：状态 %d（打滑暂停中，不计入失败）' % status)
+            return
         self.get_logger().info('导航结束：状态 %d' % status)
         self._explorer.on_navigation_result(ok, self._now(), 'status_%d' % status)
 
@@ -839,6 +860,40 @@ class ExplorerNode(Node):
         if self._goal_handle is not None:
             self._goal_handle.cancel_goal_async()
             self._goal_handle = None
+
+    # -------------------------------------------------------------- 打滑保护
+    def _on_slip_state(self, msg):
+        """slip_node 的可信状态：S2/S3/S4 暂停探索，回到 S0 再等 2 s 继续。
+
+        S1 只是"疑似"（NAV_ALLOWED 仍放行），单窗抖动不该打断当前 frontier。
+        暂停时取消目标，但 `_on_goal_result` 不会把它记成失败——否则打滑一次
+        就黑名单一个前沿，越跑越没地方去。
+        """
+        try:
+            data = json.loads(msg.data or '{}')
+        except (ValueError, TypeError):
+            return
+        state = str(data.get('trusted_state') or data.get('state') or '').upper()
+        if not state:
+            return
+        pause = [s.strip().upper() for s in
+                 str(self.get_parameter('slip_pause_states').value).split(',')
+                 if s.strip()]
+        if state in pause:
+            if self._paused_by_slip:
+                return
+            self._paused_by_slip = True
+            self._resume_after = 0.0
+            if self._goal_handle is not None:
+                self.get_logger().warn(
+                    '打滑保护：暂停探索（%s），取消当前目标（不计入失败）' % state)
+                self._cancel_goal()
+            else:
+                self.get_logger().warn('打滑保护：暂停探索（%s）' % state)
+        elif state == 'S0' and self._paused_by_slip:
+            self._paused_by_slip = False
+            self._resume_after = self._now() + 2.0
+            self.get_logger().info('打滑保护：位姿恢复（S0），2 s 后继续选点')
 
     # ------------------------------------------------------------------ 输出
     def _publish_markers(self, grid, pose):
