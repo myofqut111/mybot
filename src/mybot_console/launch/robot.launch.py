@@ -139,6 +139,8 @@ def generate_launch_description():
         respawn_delay=2.0,
         parameters=[console_params,
                     {'http_port': http_port, 'http_host': host}],
+        # 建图入口默认不要网页（纯命令行），巡检入口默认要
+        condition=IfCondition(LaunchConfiguration('console')),
     )
 
     return LaunchDescription([
@@ -158,6 +160,8 @@ def generate_launch_description():
                               description='slam 模式的参数文件，留空用包内默认'),
         DeclareLaunchArgument('with_slip', default_value='false',
                               description='是否开打滑检测+恢复（会接管 /cmd_vel 做仲裁）'),
+        DeclareLaunchArgument('console', default_value='true',
+                              description='是否起控制台网页（建图入口默认关，巡检入口默认开）'),
         # 手动兜底：with_slip 打开时会自动把 EKF 的 odom0 指到 /odom_guarded，
         # 但历史上有过"命令行明明带了 with_slip、EKF 仍然订阅 /odom"的情况
         # （1841 那轮，保护全程空转）。这两个参数留给用户显式覆盖，默认 auto。

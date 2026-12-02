@@ -43,6 +43,8 @@ PACKAGES = [
     'mybot_description',
     'mybot_patrol_executor',
     'mybot_explore',
+    'mybot_mapping',
+    'mybot_patrol',
     'mybot_slip',
 ]
 

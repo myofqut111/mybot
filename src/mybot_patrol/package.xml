@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>mybot_patrol</name>
+  <version>0.1.0</version>
+  <description>巡检入口：amcl 定位 + 导航 + 打滑保护 + 巡检三件套 + 视觉 + 控制台</description>
+  <maintainer email="my@example.com">my</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>mybot_console</exec_depend>
+  <exec_depend>mybot_navigation</exec_depend>
+  <exec_depend>mybot_slip</exec_depend>
+  <exec_depend>mybot_patrol_v2</exec_depend>
+  <exec_depend>mybot_vision</exec_depend>
+  <exec_depend>mybot_safety</exec_depend>
+  <exec_depend>mybot_bringup</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
