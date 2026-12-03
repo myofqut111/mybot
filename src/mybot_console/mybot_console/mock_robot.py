@@ -60,6 +60,10 @@ class MockRobot(Node):
         self.declare_parameter('battery_drain_per_min', 0.06)
         self.declare_parameter('scan_beams', 240)
         self.declare_parameter('max_range', 8.0)
+        # 打滑模拟：0=正常；1=轮子照转、车不动；0.3=轮子比实际多走 30%
+        # slip_after_s 让车先正常跑一段再打滑，方便对照前后差异。
+        self.declare_parameter('slip_ratio', 0.0)
+        self.declare_parameter('slip_after_s', 0.0)
 
         self._tick_hz = max(1.0, float(self.get_parameter('tick_hz').value))
         self._scan_hz = max(0.5, float(self.get_parameter('scan_hz').value))
@@ -77,6 +81,12 @@ class MockRobot(Node):
                       float(self.get_parameter('start_y').value),
                       float(self.get_parameter('start_yaw').value))
         self._cmd = (0.0, 0.0)
+        self._odom_pose = tuple(self._pose)  # 轮子以为的位姿；打滑时会比真车多走
+        self._slip_ratio = min(1.0, max(0.0, float(
+            self.get_parameter('slip_ratio').value)))
+        self._slip_after_s = max(0.0, float(
+            self.get_parameter('slip_after_s').value))
+        self._started_at = time.monotonic()
         self._goal = None
         self._last_tick = time.monotonic()
 
@@ -359,9 +369,13 @@ class MockRobot(Node):
                         self._nav_state = 'done'
             else:
                 vx, wz = self._cmd
+            # 打滑：真车只走 (1-ratio)，轮子仍按指令积分 → /odom 与 /scan 对不上，
+            # 正好喂给 mybot_slip 的"轮子在转、车没动"判据。
+            slipping = (time.monotonic() - self._started_at) >= self._slip_after_s
+            ratio = self._slip_ratio if slipping else 0.0
             new_pose, hit = mock_world.step_guarded(
-                self._pose, vx, wz, dt, self._blocked, self._w, self._h,
-                self._resolution, self._meta['origin_x'],
+                self._pose, vx * (1.0 - ratio), wz, dt, self._blocked, self._w,
+                self._h, self._resolution, self._meta['origin_x'],
                 self._meta['origin_y'])
             if hit and (abs(vx) > 1e-6 or abs(wz) > 1e-6):
                 # 撞上了：先按真实导航的做法重新规划（假车也不能一撞就死），
@@ -379,10 +393,12 @@ class MockRobot(Node):
                         self._path = []
             self._pose = new_pose
             pose = self._pose
+            # 轮子版本：撞停也照转（这才是真车打滑的样子），不做碰撞检查
+            self._odom_pose = mock_world.step(self._odom_pose, vx, wz, dt)
 
         stamp = self.get_clock().now().to_msg()
         self._publish_tf(stamp, pose)
-        self._publish_odom(stamp, pose, vx, wz)
+        self._publish_odom(stamp, self._odom_pose, vx, wz)
         self._publish_amcl(stamp, pose)
 
     def _publish_tf(self, stamp, pose):

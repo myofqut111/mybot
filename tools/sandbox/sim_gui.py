@@ -32,7 +32,7 @@ FONT_S = ("Microsoft YaHei UI", 9)
 FONT_T = ("Microsoft YaHei UI", 14, "bold")
 MONO = ("DejaVu Sans Mono", 9)
 
-SOURCES = ("全部", "探索", "导航", "注入", "其它")
+SOURCES = ("全部", "探索", "导航", "打滑", "注入", "其它")
 
 
 class SandboxApp(tk.Tk):
@@ -517,6 +517,9 @@ class SandboxApp(tk.Tk):
     def _source_of(line):
         if "[fault]" in line or "注入" in line:
             return "注入"
+        if any(k in line for k in ("[slip]", "slip_node", "打滑", "冻结",
+                                   "解冻", "重锚", "重配准")):
+            return "打滑"
         if "explore" in line:
             return "探索"
         if any(k in line for k in ("nav2", "amcl", "planner", "controller", "lifecycle")):

@@ -266,6 +266,58 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
   -p max_duration_s:=90.0 -p slip_scan_change_ratio:=0.15 \\
   -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
+    "scenarios/sim_mapping.sh": """#!/usr/bin/env bash
+# 场景：自主建图（slam + 探索 + 打滑保护，控制台/RViz 不开）
+set +u
+source /opt/ros/humble/setup.bash
+source "$HOME/fishbot_full_ws/install/setup.bash"
+SIM_WS="$MYBOT_SIM_ROOT/ws"
+if [ -f "$SIM_WS/install/setup.bash" ]; then
+  source "$SIM_WS/install/setup.bash"
+fi
+BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
+python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
+sleep 2
+exec ros2 launch fishbot_mapping mapping.launch.py \\
+  with_console:=false rviz:=false scan_match:=true with_slip:=true \\
+""",
+    "scenarios/sim_mapping_slip.sh": """#!/usr/bin/env bash
+# 场景：自主建图 + 中途打滑（15 s 后轮子比车多走 35%）
+set +u
+source /opt/ros/humble/setup.bash
+source "$HOME/fishbot_full_ws/install/setup.bash"
+SIM_WS="$MYBOT_SIM_ROOT/ws"
+if [ -f "$SIM_WS/install/setup.bash" ]; then
+  source "$SIM_WS/install/setup.bash"
+fi
+BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw \\
+  -p slip_ratio:=0.35 -p slip_after_s:=15.0 &
+python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
+sleep 2
+exec ros2 launch fishbot_mapping mapping.launch.py \\
+  with_console:=false rviz:=false scan_match:=true with_slip:=true \\
+""",
+    "scenarios/sim_slip.sh": """#!/usr/bin/env bash
+# 场景：只验打滑检测（8 s 后完全打滑：轮子转、车不动）
+# 看 logs 里应出现：suspected -> confirmed -> 动作 -> 解冻扣除 / 自检三数
+set +u
+source /opt/ros/humble/setup.bash
+source "$HOME/fishbot_full_ws/install/setup.bash"
+SIM_WS="$MYBOT_SIM_ROOT/ws"
+if [ -f "$SIM_WS/install/setup.bash" ]; then
+  source "$SIM_WS/install/setup.bash"
+fi
+ros2 run fishbot_console mock_robot --ros-args \\
+  -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
+sleep 2
+# 没有指令轮子就不转，"打滑"也无从谈起——喂一条匀速前进
+ros2 topic pub -r 20 /cmd_vel geometry_msgs/msg/Twist \\
+  '{linear: {x: 0.15}, angular: {z: 0.0}}' >/dev/null 2>&1 &
+exec ros2 run fishbot_slip slip_node --ros-args \\
+  -p recovery_enabled:=false -p reset_service:='/slip/reset'
+""",
     "faults/drop.py": '''"""丢帧：按概率丢掉消息 / 或整段切断"""
 LABEL = "丢帧"
 TOPIC = "/scan_raw"

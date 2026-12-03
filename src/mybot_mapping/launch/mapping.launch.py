@@ -32,6 +32,8 @@ def generate_launch_description():
     autostart = LaunchConfiguration('autostart')
     with_console = LaunchConfiguration('with_console')
     slam_params = LaunchConfiguration('slam_params_file')
+    with_slip = LaunchConfiguration('with_slip')
+    scan_match = LaunchConfiguration('scan_match')
 
     robot = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -41,8 +43,8 @@ def generate_launch_description():
             'localization': 'slam',
             'slam_params_file': slam_params,
             # 打滑保护必须开：建图时最容易把错位姿写进图
-            'with_slip': 'true',
-            'scan_match': 'true',
+            'with_slip': with_slip,
+            'scan_match': scan_match,
             'rviz': rviz,
             # 建图时不起巡检三件套
             'patrol': 'false',
@@ -72,6 +74,10 @@ def generate_launch_description():
                               description='true=探索立即开始，不用再调 /explore/start'),
         DeclareLaunchArgument('with_console', default_value='false',
                               description='true=保留控制台网页（默认纯命令行）'),
+        DeclareLaunchArgument('with_slip', default_value='true',
+                              description='true=开打滑保护（建图强烈建议开）'),
+        DeclareLaunchArgument('scan_match', default_value='true',
+                              description='true=开激光速度估计，喂 EKF 做打滑判据'),
         DeclareLaunchArgument('slam_params_file', default_value='',
                               description='slam_toolbox 参数文件，空=用包内默认'),
         robot,
