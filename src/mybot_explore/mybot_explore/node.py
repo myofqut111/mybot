@@ -140,6 +140,11 @@ class ExplorerNode(Node):
         self._blocked = blocked_mod.BlockedStore(
             str(self.get_parameter('blocked_file').value))
         self._blocked.load()
+        # 同一片踩中几次才永久列为禁试区（默认 2：一次可能只是偶然）
+        self._blocked_persist_hits = int(
+            self.get_parameter('blocked_persist_hits').value)
+        self._s2_keepout_at = 0.0
+        self._seed_keepouts()
         self._last_scan_msg = None
         self._cmd_linear = 0.0
         self._cmd_angular = 0.0
@@ -321,6 +326,7 @@ class ExplorerNode(Node):
             response.message = '当前是看图模式（drive:=false），不会开车'
             return response
         self._explorer = explorer_mod.Explorer(self._explorer_params())
+        self._seed_keepouts()
         self._explorer.start((pose[0], pose[1]), self._now())
         response.success = True
         response.message = '开始探索，起点 (%.2f, %.2f)' % (pose[0], pose[1])
@@ -506,6 +512,68 @@ class ExplorerNode(Node):
                 '打滑后 %.0f 秒仍没动起来，放弃这个点（已恢复建图）'
                 % float(self.get_parameter('slip_hold_timeout_s').value))
 
+    def _seed_keepouts(self):
+        """启动时把历史挡住点里"够次数"的那些灌进选点黑名单。
+
+        以前只 load 不喂给 explorer，重启后又往同一片跑，hits 白累加。
+        """
+        spots = list(getattr(self._blocked, 'spots', []) or [])
+        seeded = 0
+        for spot in spots:
+            if not blocked_mod.should_persist(spot, self._blocked_persist_hits):
+                continue
+            spot_xy = (float(spot.get('x', 0.0)), float(spot.get('y', 0.0)))
+            if spot_xy not in self._explorer.blacklist:
+                self._explorer.blacklist.append(spot_xy)
+                seeded += 1
+        if seeded:
+            self.get_logger().info(
+                '从 %s 恢复了 %d 个禁试区（同一片踩中 >= %d 次）'
+                % (str(self.get_parameter('blocked_file').value),
+                   seeded, self._blocked_persist_hits))
+
+    def _record_keepout(self, pose, slip_seconds, source):
+        """记一次挡住点；只有累计次数够格才真正列入选点黑名单。"""
+        keepout = float(self.get_parameter('keepout_radius_m').value)
+        spot = self._blocked.add(
+            pose[0], pose[1], pose[2], now=self._now_iso(), radius_m=keepout,
+            slip_seconds=slip_seconds)
+        try:
+            self._blocked.save()
+        except Exception as error:                        # noqa: BLE001
+            self.get_logger().warning('写挡住点失败：%s' % error)
+        enough = blocked_mod.should_persist(spot, self._blocked_persist_hits)
+        if enough:
+            xy = (spot['x'], spot['y'])
+            if xy not in self._explorer.blacklist:
+                self._explorer.blacklist.append(xy)
+        self.get_logger().info(
+            '已记挡住点 (%.2f, %.2f)，第 %d 次（%s，累计踩中 %.1f s）%s'
+            % (spot['x'], spot['y'], spot['hits'], source,
+               float(spot.get('slip_seconds', 0.0)),
+               '—— 已列入禁试区（半径 %.1f m）' % keepout if enough
+               else '—— 未满 %d 次，暂不列入' % self._blocked_persist_hits))
+        return spot, enough
+
+    def _record_slip_keepout(self, state):
+        """新链路（with_slip）下，S2 确认打滑时也累计挡住点。
+
+        老检测器（`slip_enabled:=true`）自己会走 `_on_slip_confirmed`，
+        两套同时开会重复计数，所以只在关了老检测器时生效。
+        """
+        if bool(self.get_parameter('slip_enabled').value):
+            return
+        now = self._now()
+        if now - float(getattr(self, '_s2_keepout_at', 0.0)) < 3.0:
+            return
+        pose = self._pose
+        if pose is None:
+            return
+        self._s2_keepout_at = now
+        self._record_keepout(
+            pose, float(self.get_parameter('slip_confirm_s').value),
+            '%s 确认打滑' % state)
+
     def _on_blocked(self, now, pose, result):
         """推台阶 / 顶矮墙：车在往前开、odom 在涨，但世界没变。
 
@@ -525,16 +593,10 @@ class ExplorerNode(Node):
         if bool(self.get_parameter('blocked_wall_enabled').value):
             self._mark_blocked_wall(pose)
         keepout = float(self.get_parameter('keepout_radius_m').value)
-        spot = self._blocked.add(
-            pose[0], pose[1], pose[2], now=self._now_iso(), radius_m=keepout,
-            slip_seconds=float(self.get_parameter('block_window_s').value))
-        try:
-            self._blocked.save()
-        except Exception as error:                        # noqa: BLE001
-            self.get_logger().warning('写挡住点失败：%s' % error)
-        self._explorer.blacklist.append((spot['x'], spot['y']))
-        self.get_logger().info(
-            '已把这一片列为禁试区（半径 %.1f m），换下一个点' % keepout)
+        self._record_keepout(
+            pose, float(self.get_parameter('block_window_s').value),
+            '推台阶/顶矮墙')
+        self.get_logger().info('换下一个点（禁试区半径 %.1f m）' % keepout)
 
     def _on_slip_confirmed(self, now, pose, result):
         self._slips += 1
@@ -548,19 +610,9 @@ class ExplorerNode(Node):
         self._close_gate('打滑确认')
         if bool(self.get_parameter('blocked_wall_enabled').value):
             self._mark_blocked_wall(pose)
-        keepout = float(self.get_parameter('keepout_radius_m').value)
-        spot = self._blocked.add(
-            pose[0], pose[1], pose[2], now=self._now_iso(), radius_m=keepout,
-            slip_seconds=float(self.get_parameter('slip_confirm_s').value))
-        try:
-            self._blocked.save()
-        except Exception as error:                        # noqa: BLE001
-            self.get_logger().warning('写挡住点失败：%s' % error)
-        # 只用于选点：把这一片拉黑，避免反复往里试
-        self._explorer.blacklist.append((spot['x'], spot['y']))
-        self.get_logger().info(
-            '已记挡住点 (%.2f, %.2f)，第 %d 次；禁试区半径 %.1f m'
-            % (spot['x'], spot['y'], spot['hits'], keepout))
+        self._record_keepout(
+            pose, float(self.get_parameter('slip_confirm_s').value),
+            '低矮障碍打滑')
 
     def _mark_blocked_wall(self, pose):
         """车头前沿画一条 0.5 m 短墙——只标有物证的那一段。"""
@@ -876,6 +928,8 @@ class ExplorerNode(Node):
         state = str(data.get('trusted_state') or data.get('state') or '').upper()
         if not state:
             return
+        if state == 'S2':
+            self._record_slip_keepout(state)
         pause = [s.strip().upper() for s in
                  str(self.get_parameter('slip_pause_states').value).split(',')
                  if s.strip()]

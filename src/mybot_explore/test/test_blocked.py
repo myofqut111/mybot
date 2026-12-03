@@ -116,5 +116,24 @@ class BlockedStoreCase(unittest.TestCase):
         self.assertEqual(keepouts[0]['x'], 1.0)
 
 
+class ShouldPersistCase(unittest.TestCase):
+    """同一片踩中几次才算"永久别去"（默认 2）。"""
+
+    def test_once_is_not_enough(self):
+        self.assertFalse(blocked_mod.should_persist({'hits': 1}, 2))
+
+    def test_twice_is_enough(self):
+        self.assertTrue(blocked_mod.should_persist({'hits': 2}, 2))
+
+    def test_missing_hits_is_zero(self):
+        self.assertFalse(blocked_mod.should_persist({}, 2))
+
+    def test_bad_value_falls_back(self):
+        self.assertFalse(blocked_mod.should_persist({'hits': 'x'}, 2))
+
+    def test_min_hits_zero_treated_as_one(self):
+        self.assertTrue(blocked_mod.should_persist({'hits': 1}, 0))
+
+
 if __name__ == '__main__':
     unittest.main()

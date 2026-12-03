@@ -86,6 +86,23 @@ def stamp_wall(grid, segment, occupied_value=100, thickness_cells=0):
     return written
 
 
+def should_persist(spot, min_hits=2):
+    """这一片是否已经够格"永久别去"。
+
+    默认 2 次：第一次可能只是偶然蹭到门槛或单次异常，一次就封 1 m 半径
+    容易把正常通道也封掉；连踩两次才算实锤地形/障碍有问题。
+    """
+    try:
+        hits = int(spot.get('hits', 0) or 0)
+    except (TypeError, ValueError):
+        hits = 0
+    try:
+        need = max(1, int(min_hits or 1))
+    except (TypeError, ValueError):
+        need = 1
+    return hits >= need
+
+
 class BlockedStore(object):
     """跨轮次的挡住点记录（JSON，原子写）。"""
 

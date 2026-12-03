@@ -107,7 +107,7 @@ explore_node:
     blocked_wall_offset_m: 0.22  # 车头前沿离车身中心的距离
     blocked_wall_len_m: 0.50     # 车宽 0.3 + 两侧各 0.1 余量
     keepout_radius_m: 1.00       # 禁试区：只影响选点，不写进地图
-    blocked_persist_hits: 2      # 同一片打滑几次算"真挡住"
+    blocked_persist_hits: 2      # 同一片踩中几次才永久列为禁试区（默认 2；1 次可能只是偶然蹭到）
     blocked_file: "~/.ros/mybot_blocked.json"
     look_around: true        # 到点转一圈，让同一片区域被多角度看到
     look_around_yaw: 6.283   # 一圈；会按 ≤180° 拆成多次绝对转向

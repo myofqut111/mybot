@@ -141,3 +141,36 @@ class SlipPauseContractTest(unittest.TestCase):
         self.assertLess(body.index("if self._paused_by_slip:"),
                         body.index("self._explorer.step("))
 
+
+class KeepoutThresholdTest(unittest.TestCase):
+    """同一片踩中 2 次才永久拉黑；重启要恢复历史禁试区；S2 也要计数。"""
+
+    def test_threshold_used(self):
+        src = _read()
+        self.assertIn("blocked_mod.should_persist(", src)
+        self.assertIn("self._blocked_persist_hits", src)
+
+    def test_first_hit_does_not_ban(self):
+        src = _read()
+        # 旧写法：一踩中就 append，第一次偶然蹭到也会把正常通道封死
+        self.assertNotIn(
+            "self._explorer.blacklist.append((spot['x'], spot['y']))", src)
+        body = src.split("def _record_keepout(", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("should_persist", body)
+        self.assertIn("if enough:", body)
+
+    def test_seed_keepouts_on_start(self):
+        src = _read()
+        self.assertIn("def _seed_keepouts(", src)
+        # 初始化一次、每次 start 再灌一次（Explorer 会重建，黑名单会丢）
+        self.assertGreaterEqual(src.count("self._seed_keepouts()"), 2)
+
+    def test_s2_records_keepout(self):
+        src = _read()
+        self.assertIn("def _record_slip_keepout(", src)
+        self.assertIn("if state == 'S2':", src)
+        self.assertIn("self._record_slip_keepout(state)", src)
+        body = src.split("def _record_slip_keepout(", 1)[1].split("\n    def ", 1)[0]
+        # 老检测器开着时它自己会记，不能重复计数
+        self.assertIn("slip_enabled", body)
+
