@@ -70,7 +70,8 @@ class ScanCompareCase(unittest.TestCase):
 
 class SlipDetectorCase(unittest.TestCase):
     def setUp(self):
-        self.detector = slip_mod.SlipDetector({'slip_min_hits': 5})
+        # 0.2.21 起老检测器默认关（交给 mybot_slip），用例里显式打开
+        self.detector = slip_mod.SlipDetector({'slip_min_hits': 5, 'slip_enabled': True})
 
     def drive(self, ticks, odom_step=0.2, drift_step=0.1,
               scan_fn=None, start=0.0, linear=0.15, angular=0.0):
