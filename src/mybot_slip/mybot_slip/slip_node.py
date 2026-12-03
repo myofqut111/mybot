@@ -123,6 +123,8 @@ class SlipNode(Node):
         self.declare_parameter('set_pose_timeout_s', 0.25)
         self.declare_parameter('fit_residual_scale', 0.05)
         self.declare_parameter('odom_guard_out', '/odom_guarded')
+        # 沙盒里没有 EKF，没人订阅是正常的；置 false 只关掉那条 10 s 一次的 ERROR
+        self.declare_parameter('guard_warn_enabled', True)
         # 由守门节点接管 odom→base_link（开启时 EKF 的 publish_tf 必须关掉）
         self.declare_parameter('odom_guard_publish_tf', False)
         self.declare_parameter('covariance_position_factor', 100.0)
@@ -1833,7 +1835,7 @@ class SlipNode(Node):
                                fit.get('dx') or 0.0, fit.get('dy') or 0.0))
             else:
                 fit_txt = '配准 无'
-            if self.odom_guard is not None:
+            if self.odom_guard is not None and self.p('guard_warn_enabled'):
                 subs = self.odom_guard.subscriber_count()
                 if subs == 0:
                     # 只在启动时报一次等于没人看得见——1841 那轮就是保护根本没接上、

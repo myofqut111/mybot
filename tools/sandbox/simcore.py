@@ -316,7 +316,8 @@ sleep 2
 ros2 topic pub -r 20 /cmd_vel geometry_msgs/msg/Twist \\
   '{linear: {x: 0.15}, angular: {z: 0.0}}' >/dev/null 2>&1 &
 exec ros2 run fishbot_slip slip_node --ros-args \\
-  -p recovery_enabled:=false -p reset_service:='/slip/reset'
+  -p recovery_enabled:=false -p scan_topic:=/scan -p guard_warn_enabled:=false \\
+  -p reset_service:='/slip/reset'
 """,
     "faults/drop.py": '''"""丢帧：按概率丢掉消息 / 或整段切断"""
 LABEL = "丢帧"
