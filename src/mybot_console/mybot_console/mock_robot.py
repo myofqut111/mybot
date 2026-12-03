@@ -23,7 +23,7 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Float32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
@@ -116,6 +116,7 @@ class MockRobot(Node):
             LaserScan, 'scan', _sensor_qos())
         self._map_pub = self.create_publisher(
             OccupancyGrid, 'map', _latched_qos())
+        self._imu_pub = self.create_publisher(Imu, 'imu', _sensor_qos())
         self._battery_pub = self.create_publisher(
             Float32, 'battery/voltage', 10)
         # 假车不是执行器：用它自己的主题，别占 /patrol/execution/status。
@@ -399,6 +400,7 @@ class MockRobot(Node):
         stamp = self.get_clock().now().to_msg()
         self._publish_tf(stamp, pose)
         self._publish_odom(stamp, self._odom_pose, vx, wz)
+        self._publish_imu(stamp, wz)
         self._publish_amcl(stamp, pose)
 
     def _publish_tf(self, stamp, pose):
@@ -436,6 +438,23 @@ class MockRobot(Node):
         odom.twist.twist.linear.x = float(vx)
         odom.twist.twist.angular.z = float(wz)
         self._odom_pub.publish(odom)
+
+    def _publish_imu(self, stamp, wz):
+        """假 IMU：只给角速度 + 加速度，姿态不提供（和真实车的 MPU6050 一致）。
+
+        打滑检测的窗口判据里有一条"IMU 超过 100 ms 没数据 → 这一窗不判"，
+        沙盒里没有 IMU 会让所有窗口被判无效、状态永远停在 normal。
+        这里只补最必要的两路：angular_velocity.z（车体真角速度）和
+        linear_acceleration.z≈9.81（静止时的重力），姿态协方差置 -1 表示无效。
+        """
+        msg = Imu()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'base_link'
+        msg.angular_velocity.z = float(wz)
+        # 一点点噪声，让 acc_rms 类判据不至于恒为 0
+        msg.linear_acceleration.z = 9.81 + 0.02 * math.sin(stamp.sec + stamp.nanosec * 1e-9)
+        msg.orientation_covariance[0] = -1.0
+        self._imu_pub.publish(msg)
 
     def _publish_amcl(self, stamp, pose):
         """假装 AMCL 报了定位。协方差给个 0.02（约 14 cm 标准差）。"""

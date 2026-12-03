@@ -76,6 +76,9 @@ class SlipNode(Node):
         self.declare_parameter('action_topic', '/slip/action')
         self.declare_parameter('report_topic', '/slip/report')
         self.declare_parameter('debug_period_s', 5.0)   # 0 = 不打采样日志
+        # 每窗一行明细（t0/dt/valid/warmup/cov/denc/判定）。默认关：
+        # 排查"为什么一直 normal"时打开，能一眼看出是窗口被跳过还是判据没触发。
+        self.declare_parameter('debug_windows', False)
         self.declare_parameter('use_header_stamp', False)  # 默认按接收时间切窗（各话题时钟可能不一致）
         self.declare_parameter('max_stamp_offset', 2.0)   # 时间戳与本机差超过它就当不可信
         self.declare_parameter('pause_on_suspect', False)  # 已废弃：方案 §10.1 不允许停建图
@@ -812,6 +815,20 @@ class SlipNode(Node):
                     win['acc_rms'] = math.sqrt(
                         sum(d * d for d in devs) / len(devs))
             verdict = self._evaluate(win)
+            if self.p('debug_windows'):
+                self.get_logger().info(
+                    '窗 t0=%.2f dt=%.2f valid=%s warmup=%s cov=%.2f '
+                    'denc=%.3f scan_ok=%s dx=%s 判定=%s usable=%s 原因=%s' % (
+                        float(win.get('t0') or 0.0), float(win.get('dt') or 0.0),
+                        win.get('valid'), win.get('warmup'),
+                        float(win.get('cmd_coverage', -1.0)),
+                        float(win.get('denc') or 0.0),
+                        win.get('scan_ok'),
+                        ('%.3f' % float((verdict.get('detail') or {})
+                                        .get('fit', {}).get('dx') or 0.0))
+                        if (verdict.get('detail') or {}).get('fit') else '无',
+                        verdict.get('type'), verdict.get('usable'),
+                        win.get('reason') or '-'))
             if verdict.get('slip'):
                 self._suspect_until = now + float(self.p('suspect_hold_s'))
                 # 记下这一段"位姿不可信"的时间，延迟门控据此丢缓冲里的帧
