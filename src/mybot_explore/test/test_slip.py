@@ -147,7 +147,7 @@ class SlipDetectorCase(unittest.TestCase):
     def test_suspect_before_confirmed(self):
         self.drive(3)
         self.assertEqual(self.detector.state, slip_mod.SUSPECT)
-        detector = slip_mod.SlipDetector()
+        detector = slip_mod.SlipDetector({'slip_enabled': True})
         detector.update(0.0, (0, 0), (0, 0), wall_scan(1.0), 0.2, 0.0)
         detector.update(0.5, (0.2, 0), (0.1, 0), wall_scan(1.0), 0.2, 0.0)
         self.assertEqual(detector.state, slip_mod.SUSPECT)
