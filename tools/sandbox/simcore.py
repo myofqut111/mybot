@@ -300,8 +300,9 @@ exec ros2 launch fishbot_mapping mapping.launch.py \\
   with_console:=false rviz:=false scan_match:=true with_slip:=true \\
 """,
     "scenarios/sim_slip.sh": """#!/usr/bin/env bash
-# 场景：只验打滑检测（8 s 后完全打滑：轮子转、车不动）
-# 看 logs 里应出现：suspected -> confirmed -> 动作 -> 解冻扣除 / 自检三数
+# 场景：只验打滑检测 + 恢复动作（8 s 后完全打滑：轮子转、车不动）
+# 链路：mock -> slip_node 判 S1/S2 -> cmd_mux 让路 -> slip_executor 发后退
+# 看 logs 里应出现：suspected -> confirmed -> 执行动作 back -> 解冻扣除 / 自检三数
 set +u
 source /opt/ros/humble/setup.bash
 source "$HOME/fishbot_full_ws/install/setup.bash"
@@ -312,11 +313,15 @@ fi
 ros2 run fishbot_console mock_robot --ros-args \\
   -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
 sleep 2
-# 没有指令轮子就不转，"打滑"也无从谈起——喂一条匀速前进
-ros2 topic pub -r 20 /cmd_vel geometry_msgs/msg/Twist \\
+# 仲裁：导航指令走 /cmd_vel_nav，恢复动作走 /cmd_vel_slip，两路仲裁到 /cmd_vel
+ros2 run fishbot_slip cmd_mux &
+ros2 run fishbot_slip slip_executor &
+sleep 1
+# 没有指令轮子就不转，"打滑"也无从谈起——喂一条匀速前进（发到 nav 那一路）
+ros2 topic pub -r 20 /cmd_vel_nav geometry_msgs/msg/Twist \\
   '{linear: {x: 0.15}, angular: {z: 0.0}}' >/dev/null 2>&1 &
 exec ros2 run fishbot_slip slip_node --ros-args \\
-  -p recovery_enabled:=false -p scan_topic:=/scan -p guard_warn_enabled:=false \\
+  -p recovery_enabled:=true -p scan_topic:=/scan -p guard_warn_enabled:=false \\
   -p reset_service:='/slip/reset'
 """,
     "faults/drop.py": '''"""丢帧：按概率丢掉消息 / 或整段切断"""
