@@ -51,9 +51,9 @@ def generate_launch_description():
                               description='true=真的发 NavigateToPose 让车走'),
         DeclareLaunchArgument('autostart', default_value='false',
                               description='true=一起就自动开始，不用调服务'),
-        DeclareLaunchArgument('slip_enabled', default_value='true',
+        DeclareLaunchArgument('slip_enabled', default_value='false',
                               description='探索自带的打滑检测；和 mybot_slip 同跑时传 false'),
-        DeclareLaunchArgument('scan_gate_enabled', default_value='true',
+        DeclareLaunchArgument('scan_gate_enabled', default_value='false',
                               description='探索自带的 /scan 门控；用 mybot_slip 的 /scan_safe 时传 false'),
         node,
     ])

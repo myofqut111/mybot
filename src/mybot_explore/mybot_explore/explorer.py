@@ -79,7 +79,7 @@ DEFAULTS = {
     'seal_radius_m': 0.25,
     'look_around': True,
     'look_around_yaw': 6.283,
-    'look_around_speed': 2.0,
+    'look_around_speed': 1.0,
     'look_around_timeout_s': 30.0,
     'progress_epsilon_m': 0.15,
     'max_consecutive_failures': 10,

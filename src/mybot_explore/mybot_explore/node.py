@@ -104,7 +104,7 @@ class ExplorerNode(Node):
         self.declare_parameter('keepout_radius_m', 1.00)
         self.declare_parameter('blocked_persist_hits', 2)
         self.declare_parameter('blocked_file', blocked_mod.DEFAULT_PATH)
-        self.declare_parameter('scan_gate_enabled', True)
+        self.declare_parameter('scan_gate_enabled', False)
         self.declare_parameter('scan_gate_topic', '/explore/scan_gate')
 
         # ---- 状态 ----

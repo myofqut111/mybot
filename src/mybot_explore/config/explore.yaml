@@ -72,7 +72,7 @@ explore_node:
     # ---- 打滑 / 低矮障碍（2026-11-16）----
     # 判据 A：map→odom 在长（SLAM 说没动、odom 说在走）；
     # 判据 B：近场扫描没变而 odom 在涨。A 且 B 才判打滑。
-    slip_enabled: true
+    slip_enabled: false          # 交给 mybot_slip（本条为老版探索内检测器，默认关）
     slip_check_period_s: 0.5
     slip_window_s: 3.0
     slip_odom_min_m: 0.05        # 一拍(0.5s)里 odom 走这么多才算在动（≈0.1 m/s 下限）
@@ -111,11 +111,11 @@ explore_node:
     blocked_file: "~/.ros/mybot_blocked.json"
     look_around: true        # 到点转一圈，让同一片区域被多角度看到
     look_around_yaw: 6.283   # 一圈；会按 ≤180° 拆成多次绝对转向
-    look_around_speed: 2.0   # 名义角速度；1.2->2.0，一圈从 5.2 s 降到 3.1 s
+    look_around_speed: 1.0   # 名义角速度；2.0 rad/s 时激光每帧转 11.5°，点云畸变大
     look_around_timeout_s: 30.0
     max_duration_s: 1200.0   # 整场探索最多 20 分钟
     return_home: true        # 探完回起点
-    scan_gate_enabled: true
+    scan_gate_enabled: false      # 同理：门控由 mybot_slip 的 /scan_gated 负责
     scan_gate_topic: /explore/scan_gate
     home_settle_s: 3.0
     home_timeout_s: 120.0

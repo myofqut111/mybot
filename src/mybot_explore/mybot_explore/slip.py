@@ -30,7 +30,7 @@ A 与 B 必须同时成立，并排除三种正常情况：原地转、空旷区
 import math
 
 DEFAULTS = {
-    'slip_enabled': True,
+    'slip_enabled': False,
     'slip_check_period_s': 0.5,
     'slip_window_s': 3.0,
     'slip_odom_min_m': 0.05,
