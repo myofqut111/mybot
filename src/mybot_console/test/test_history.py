@@ -37,7 +37,7 @@ class PointHistoryCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='hist-')
 
     def test_empty_dir(self):
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertTrue(out['ok'])
         self.assertEqual(out['runs'], 0)
         self.assertEqual(out['points'], [])
@@ -56,7 +56,7 @@ class PointHistoryCase(unittest.TestCase):
             {'point': 'p1', 'expect': 'present', 'verdict': 'tp', 'detections': [{'label': 'x'}]},
             {'point': 'p2', 'expect': 'present', 'verdict': 'fn', 'detections': []},
         ])
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['runs'], 2)
         self.assertEqual(out['routes'], ['main2'])
         self.assertEqual(len(out['points']), 2)
@@ -73,14 +73,14 @@ class PointHistoryCase(unittest.TestCase):
             {'point': 'p1', 'expect': 'present', 'verdict': 'fn', 'detections': []},
             {'point': 'p1', 'expect': 'present', 'verdict': 'tp', 'detections': [{'label': 'x'}]},
         ])
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['points'][0]['runs'], 1)
 
     def test_route_filter(self):
         write_run(self.tmp, 'a', 'main2', [{'point': 'p1', 'expect': 'present', 'verdict': 'tp',
                                             'detections': [{'label': 'x'}]}])
         write_run(self.tmp, 'b', 'main3', [{'point': 'q1', 'expect': 'present', 'verdict': 'fn'}])
-        out = history.point_history(self.tmp, route='main3')
+        out = history.point_history(self.tmp, days=0, route='main3')
         self.assertEqual(len(out['points']), 1)
         self.assertEqual(out['points'][0]['route'], 'main3')
         self.assertEqual(out['runs'], 1)
@@ -94,19 +94,22 @@ class PointHistoryCase(unittest.TestCase):
         write_run(self.tmp, 'new', 'main2', [{'point': 'p1', 'expect': 'present',
                                               'verdict': 'tp',
                                               'detections': [{'label': 'x'}]}])
-        out = history.point_history(self.tmp, days=7)
+        # 用固定的 now，否则测试写死的时间（2026-11-06）过了 7 天就全过期
+        from datetime import datetime as _datetime
+        out = history.point_history(self.tmp, days=7,
+                                    now=_datetime(2026, 11, 8, 10, 0))
         self.assertEqual(out['runs'], 1, '30 天前那轮应被 days 过滤掉')
 
     def test_no_expect_means_unknown(self):
         write_run(self.tmp, 'a', 'main2', [{'point': 'p1', 'detections': [{'label': 'x'}]}])
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['points'][0]['unknown'], 1)
         self.assertEqual(out['points'][0]['samples'][0]['verdict'], '')
 
     def test_bad_verdict_falls_back_to_unknown(self):
         write_run(self.tmp, 'a', 'main2', [{'point': 'p1', 'expect': 'present',
                                             'verdict': 'weird'}])
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['points'][0]['unknown'], 1)
 
     def test_run_label_uses_uuid_when_header_has_no_id(self):
@@ -120,7 +123,7 @@ class PointHistoryCase(unittest.TestCase):
                                      'status': 'ok', 'expect': 'present',
                                      'verdict': 'tp', 'detections': [{'label': 'x'}],
                                      'time': '2026-11-09T19:15:41'}) + '\n')
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['points'][0]['samples'][0]['run'], '013b39eb')
 
     def test_sample_time_uses_point_time_not_run_time(self):
@@ -133,7 +136,7 @@ class PointHistoryCase(unittest.TestCase):
                                      'status': 'ok', 'expect': 'present',
                                      'verdict': 'tp', 'detections': [{'label': 'x'}],
                                      'time': '2026-11-09T19:17:33'}) + '\n')
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(out['points'][0]['last_time'], '2026-11-09T19:17:33')
 
     def test_detected_falls_back_to_verdict(self):
@@ -145,7 +148,7 @@ class PointHistoryCase(unittest.TestCase):
             handle.write(json.dumps({'type': 'point', 'point_id': 'p1',
                                      'status': 'ok', 'expect': 'present',
                                      'verdict': 'tp'}) + '\n')
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertTrue(out['points'][0]['samples'][0]['detected'])
 
     def test_broken_lines_are_skipped(self):
@@ -154,7 +157,7 @@ class PointHistoryCase(unittest.TestCase):
                                                    'detections': [{'label': 'x'}]}])
         with open(path, 'a', encoding='utf-8') as handle:
             handle.write('{"type": "point", "point_id": "p2"')   # 被 kill 时常见的半行
-        out = history.point_history(self.tmp)
+        out = history.point_history(self.tmp, days=0)
         self.assertEqual(len(out['points']), 1)
 
     def test_samples_capped(self):
@@ -162,7 +165,7 @@ class PointHistoryCase(unittest.TestCase):
             write_run(self.tmp, 'run%d' % index, 'main2',
                       [{'point': 'p1', 'expect': 'present', 'verdict': 'tp',
                         'detections': [{'label': 'x'}]}])
-        out = history.point_history(self.tmp, per_point=3)
+        out = history.point_history(self.tmp, days=0, per_point=3)
         self.assertEqual(out['points'][0]['runs'], 5)
         self.assertEqual(len(out['points'][0]['samples']), 3)
 
@@ -171,7 +174,7 @@ class PointHistoryCase(unittest.TestCase):
             {'point': 'p1', 'expect': 'present', 'verdict': 'tp', 'detections': [{'label': 'x'}]},
             {'point': 'p2', 'expect': 'absent', 'verdict': 'tn', 'detections': []},
         ])
-        out = {row['point']: row for row in history.point_history(self.tmp)['points']}
+        out = {row['point']: row for row in history.point_history(self.tmp, days=0)['points']}
         self.assertTrue(out['p1']['samples'][0]['detected'])
         self.assertFalse(out['p2']['samples'][0]['detected'])
 

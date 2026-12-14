@@ -233,10 +233,15 @@ TEMPLATES = {
 # 场景：mock 探索（正常）
 set +u
 source /opt/ros/humble/setup.bash
-source "$HOME/fishbot_full_ws/install/setup.bash"
-SIM_WS="$MYBOT_SIM_ROOT/ws"
-if [ -f "$SIM_WS/install/setup.bash" ]; then
-  source "$SIM_WS/install/setup.bash"     # 沙盒里改过的代码覆盖上来
+# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
+# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+else
+  SIM_WS="$MYBOT_SIM_ROOT/ws"
+  if [ -f "$SIM_WS/install/setup.bash" ]; then
+    source "$SIM_WS/install/setup.bash"
+  fi
 fi
 BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
 MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
@@ -251,10 +256,15 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
 # 场景：探索 + 打滑底盘（轮子转但车不动）
 set +u
 source /opt/ros/humble/setup.bash
-source "$HOME/fishbot_full_ws/install/setup.bash"
-SIM_WS="$MYBOT_SIM_ROOT/ws"
-if [ -f "$SIM_WS/install/setup.bash" ]; then
-  source "$SIM_WS/install/setup.bash"     # 沙盒里改过的代码覆盖上来
+# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
+# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+else
+  SIM_WS="$MYBOT_SIM_ROOT/ws"
+  if [ -f "$SIM_WS/install/setup.bash" ]; then
+    source "$SIM_WS/install/setup.bash"
+  fi
 fi
 BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
 MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
@@ -270,34 +280,46 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
 # 场景：自主建图（slam + 探索 + 打滑保护，控制台/RViz 不开）
 set +u
 source /opt/ros/humble/setup.bash
-source "$HOME/fishbot_full_ws/install/setup.bash"
-SIM_WS="$MYBOT_SIM_ROOT/ws"
-if [ -f "$SIM_WS/install/setup.bash" ]; then
-  source "$SIM_WS/install/setup.bash"
+# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
+# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+else
+  SIM_WS="$MYBOT_SIM_ROOT/ws"
+  if [ -f "$SIM_WS/install/setup.bash" ]; then
+    source "$SIM_WS/install/setup.bash"
+  fi
 fi
 BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 sleep 2
 exec ros2 launch fishbot_mapping mapping.launch.py \\
   with_console:=false rviz:=false scan_match:=true with_slip:=true \\
+  explore:=true autostart:=true
 """,
     "scenarios/sim_mapping_slip.sh": """#!/usr/bin/env bash
-# 场景：自主建图 + 中途打滑（15 s 后轮子比车多走 35%）
+# 场景：自主建图 + 中途打滑（15~45 s 轮子比车多走 80%，之后恢复正常）
 set +u
 source /opt/ros/humble/setup.bash
-source "$HOME/fishbot_full_ws/install/setup.bash"
-SIM_WS="$MYBOT_SIM_ROOT/ws"
-if [ -f "$SIM_WS/install/setup.bash" ]; then
-  source "$SIM_WS/install/setup.bash"
+# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
+# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+else
+  SIM_WS="$MYBOT_SIM_ROOT/ws"
+  if [ -f "$SIM_WS/install/setup.bash" ]; then
+    source "$SIM_WS/install/setup.bash"
+  fi
 fi
 BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw \\
-  -p slip_ratio:=0.35 -p slip_after_s:=15.0 &
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map \\
+  -p slip_ratio:=0.8 -p slip_after_s:=15.0 -p slip_until_s:=45.0 &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 sleep 2
 exec ros2 launch fishbot_mapping mapping.launch.py \\
   with_console:=false rviz:=false scan_match:=true with_slip:=true \\
+  explore:=true autostart:=true
 """,
     "scenarios/sim_slip.sh": """#!/usr/bin/env bash
 # 场景：只验打滑检测 + 恢复动作（8 s 后完全打滑：轮子转、车不动）
@@ -305,10 +327,15 @@ exec ros2 launch fishbot_mapping mapping.launch.py \\
 # 看 logs 里应出现：suspected -> confirmed -> 执行动作 back -> 解冻扣除 / 自检三数
 set +u
 source /opt/ros/humble/setup.bash
-source "$HOME/fishbot_full_ws/install/setup.bash"
-SIM_WS="$MYBOT_SIM_ROOT/ws"
-if [ -f "$SIM_WS/install/setup.bash" ]; then
-  source "$SIM_WS/install/setup.bash"
+# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
+# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+else
+  SIM_WS="$MYBOT_SIM_ROOT/ws"
+  if [ -f "$SIM_WS/install/setup.bash" ]; then
+    source "$SIM_WS/install/setup.bash"
+  fi
 fi
 ros2 run fishbot_console mock_robot --ros-args \\
   -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
@@ -324,6 +351,25 @@ exec ros2 run fishbot_slip slip_node --ros-args \\
   -p recovery_enabled:=true -p scan_topic:=/scan -p guard_warn_enabled:=false \\
   -p reset_service:='/slip/reset'
 """,
+    "faults/spike.py": '''"""尖刺：偶发把单个字段打到离谱值"""
+LABEL = "尖刺"
+TOPIC = "/scan_raw"
+ARGS = {"rate": 0.02, "spike": 10.0}
+
+
+def inject(msg, args, ctx):
+    if ctx.random() >= float(args.get("rate", 0.0)):
+        return msg
+    value = float(args.get("spike", 10.0))
+    if hasattr(msg, "ranges") and len(msg.ranges):
+        idx = int(ctx.random() * len(msg.ranges)) % len(msg.ranges)
+        msg.ranges[idx] = value
+    elif hasattr(msg, "pose") and hasattr(msg.pose, "pose"):
+        msg.pose.pose.position.x += value
+    elif hasattr(msg, "twist") and hasattr(msg.twist, "twist"):
+        msg.twist.twist.linear.x = value
+    return msg
+''',
     "faults/drop.py": '''"""丢帧：按概率丢掉消息 / 或整段切断"""
 LABEL = "丢帧"
 TOPIC = "/scan_raw"

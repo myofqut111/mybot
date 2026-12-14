@@ -31,6 +31,7 @@ TYPE_TABLE = {
     "imu": ("sensor_msgs.msg", "Imu"),
     "image": ("sensor_msgs.msg", "Image"),
     "pose": ("geometry_msgs.msg", "PoseStamped"),
+    "cmd_vel": ("geometry_msgs.msg", "Twist"),
 }
 
 
@@ -158,10 +159,11 @@ class FaultBridge(Node):
                 self.get_logger().warn("不知道 %s 的消息类型，跳过" % topic)
                 continue
             out = topic[:-4] if topic.endswith("_raw") else topic + "/out"
-            self._pubs[key] = self.create_publisher(msg_cls, out, qos_profile_sensor_data)
+            # 用 RELIABLE（默认深度 10）：真车的 /scan /odom 都是可靠发布，
+            # slip_node/EKF 按 RELIABLE 订阅；桥接若 BEST_EFFORT，它们会收不到。
+            self._pubs[key] = self.create_publisher(msg_cls, out, 10)
             self._subs[key] = self.create_subscription(
-                msg_cls, topic, lambda msg, k=key: self._on_raw(k, msg),
-                qos_profile_sensor_data)
+                msg_cls, topic, lambda msg, k=key: self._on_raw(k, msg), 10)
             self._counts[key] = [0, 0, 0]
             self.get_logger().info("管线：%s -> %s（%s）"
                                    % (topic, out, msg_cls.__name__))

@@ -1336,8 +1336,11 @@ class SlipNode(Node):
     def _call_set_pose(self, x, y, yaw, quality):
         """直接告诉 EKF 新位姿（robot_localization 的 /set_pose 服务）。"""
         try:
+            # 延迟导入必须放在 if 外面：放里面时第一次调用建好 client，第二次
+            # 跳过 if 分支，名字 SetPose 在函数里没绑定过 → UnboundLocalError：
+            # local variable 'SetPose' referenced before assignment
+            from robot_localization.srv import SetPose
             if self._set_pose_cli is None:
-                from robot_localization.srv import SetPose  # 延迟导入
                 self._set_pose_cli = self.create_client(
                     SetPose, str(self.p('set_pose_service')))
             cli = self._set_pose_cli
@@ -1346,7 +1349,6 @@ class SlipNode(Node):
                                        % self.p('set_pose_service'))
                 self._set_pose_done = False
                 return
-            from geometry_msgs.msg import PoseWithCovarianceStamped
             req = SetPose.Request()
             req.pose.header.stamp = self.get_clock().now().to_msg()
             req.pose.header.frame_id = 'odom'

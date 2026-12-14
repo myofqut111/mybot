@@ -566,7 +566,7 @@ class ExplorerNode(Node):
         now = self._now()
         if now - float(getattr(self, '_s2_keepout_at', 0.0)) < 3.0:
             return
-        pose = self._pose
+        pose = self._pose()
         if pose is None:
             return
         self._s2_keepout_at = now

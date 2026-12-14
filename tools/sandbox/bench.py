@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""沙盒自动裁判：跑一个场景 → 采一段数据 → 算指标 → 输出 CSV / markdown 行。
+
+用法（在能跑 ROS 的那一侧，先 source /opt/ros/humble/setup.bash）：
+    python3 tools/sandbox/bench.py --scenario sim_slip.sh --seconds 30
+    python3 tools/sandbox/bench.py --scenario sim_mapping_slip.sh --seconds 60
+    python3 tools/sandbox/bench.py --scenario sim_mapping.sh --seconds 60 --csv bench.csv
+    python3 tools/sandbox/bench.py --selftest          # 不起 ROS，只测算指标
+
+指标（每行一个场景）：
+    ate_rmse_m / ate_max_m   位姿误差（/odometry/filtered，没有就 /odom）对 /sim/ground_truth
+    slip_events / slip_s     进非 normal 状态的次数 / 累计时长
+    min_clearance_m          真值位姿到地图占用格的最近距离（越小越贴墙）
+    jerk_rms                 线速度抖动的 RMS（/cmd_vel 的二阶差分）
+    map_known / map_isolated 末帧地图已知率 / 孤立障碍率
+"""
+from __future__ import print_function
+
+import argparse
+import csv
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SIMCORE = os.path.join(HERE, 'simcore.py')
+COLUMNS = ['scenario', 'seconds', 'est', 'ate_rmse_m', 'ate_max_m', 'slip_events',
+           'slip_s', 'min_clearance_m', 'jerk_rms', 'map_known', 'map_isolated']
+
+
+# ------------------------------------------------------------------ 纯计算
+def _sorted(series):
+    return sorted(series, key=lambda row: row[0])
+
+
+def _lerp(series, t):
+    """series=[(t,x,y)] 已排序；取 t 时刻的 (x, y)，两端外推用最邻近。"""
+    if not series:
+        return None
+    if t <= series[0][0]:
+        return series[0][1], series[0][2]
+    if t >= series[-1][0]:
+        return series[-1][1], series[-1][2]
+    lo, hi = 0, len(series) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if series[mid][0] <= t:
+            lo = mid
+        else:
+            hi = mid
+    t0, x0, y0 = series[lo]
+    t1, x1, y1 = series[hi]
+    span = t1 - t0
+    if span <= 1e-9:
+        return x1, y1
+    a = (t - t0) / span
+    return x0 + (x1 - x0) * a, y0 + (y1 - y0) * a
+
+
+def pose_errors(est, truth):
+    """est / truth 都是 [(t, x, y)] → 每个 est 样本对真值的误差（米）。"""
+    if not est or not truth:
+        return []
+    truth = _sorted(truth)
+    errors = []
+    for t, x, y in est:
+        ref = _lerp(truth, t)
+        if ref is None:
+            continue
+        errors.append(math.hypot(x - ref[0], y - ref[1]))
+    return errors
+
+
+def rmse(values):
+    if not values:
+        return 0.0
+    return math.sqrt(sum(v * v for v in values) / len(values))
+
+
+def jerk_rms(cmds):
+    """cmds=[(t, vx, wz)] → 线速度加加速度 RMS（跳过停着的样本）。"""
+    cmds = _sorted(cmds)
+    accel = []
+    for i in range(1, len(cmds)):
+        dt = cmds[i][0] - cmds[i - 1][0]
+        # 20 Hz 指令里偶尔夹一条乱序/重复时间戳，dt 极小会把差分放大成天文数字
+        if dt < 0.02 or dt > 0.2:
+            continue
+        a = (cmds[i][1] - cmds[i - 1][1]) / dt
+        accel.append((cmds[i][0], a, cmds[i][1]))
+    jerks = []
+    for i in range(1, len(accel)):
+        dt = accel[i][0] - accel[i - 1][0]
+        if dt < 0.02 or dt > 0.2:
+            continue
+        if abs(accel[i][2]) < 0.02 and abs(accel[i - 1][2]) < 0.02:
+            continue
+        jerks.append(abs(accel[i][1] - accel[i - 1][1]) / dt)
+    return rmse(jerks), len(jerks)
+
+
+def map_metrics(cells, res=0.05):
+    """cells = [(wx, wy)] 占用格世界坐标；返回 (孤立数, 总数)。
+
+    先按分辨率落到整数格子上，再数 8 邻域里有没有别的占用格。
+    """
+    step = max(res, 1e-6)
+    grid = {}
+    for x, y in cells:
+        grid[(int(round(x / step)), int(round(y / step)))] = True
+    iso = 0
+    for (gx, gy) in grid:
+        near = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                if (gx + dx, gy + dy) in grid:
+                    near += 1
+        if near < 2:
+            iso += 1
+    return iso, len(grid)
+
+
+def clearance(truth, cells):
+    """真值位姿到占用格的最小距离（米）；样本多时抽稀。"""
+    if not truth or not cells:
+        return None
+    truth = _sorted(truth)
+    step = max(1, len(truth) // 120)
+    poses = truth[::step]
+    best = None
+    for _, x, y in poses:
+        for cx, cy in cells:
+            d = math.hypot(x - cx, y - cy)
+            if best is None or d < best:
+                best = d
+                if best < 0.05:
+                    return best
+    return best
+
+
+def summarize(scenario, seconds, est_src, series, map_msg):
+    """把采集到的序列算成一行（dict）。series = {truth, est, cmd, states}。"""
+    truth = _sorted(series.get('truth') or [])
+    est = _sorted(series.get('est') or [])
+    errors = pose_errors(est, truth)
+    states = _sorted(series.get('states') or [])
+    slip_events, slip_s, last_state, prev_t = 0, 0.0, 'normal', None
+    for t, name in states:
+        if name != 'normal' and last_state == 'normal':
+            slip_events += 1
+        if prev_t is not None and last_state != 'normal':
+            slip_s += max(0.0, t - prev_t)
+        last_state, prev_t = name, t
+    jrms, jn = jerk_rms(series.get('cmd') or [])
+    cells, known, total, iso = [], 0, 0, 0
+    if map_msg is not None:
+        info = map_msg.info
+        data = map_msg.data
+        res = info.resolution
+        ox, oy = info.origin.position.x, info.origin.position.y
+        total = len(data)
+        for idx, value in enumerate(data):
+            if value >= 0:
+                known += 1
+            if value >= 65:
+                cells.append((ox + (idx % info.width + 0.5) * res,
+                              oy + (idx // info.width + 0.5) * res))
+        iso, _ = map_metrics(cells, res)
+    nearest = clearance(truth, cells)
+    return {
+        'scenario': scenario,
+        'seconds': '%d' % seconds,
+        'est': est_src,
+        'ate_rmse_m': '%.3f' % rmse(errors),
+        'ate_max_m': '%.3f' % (max(errors) if errors else 0.0),
+        'slip_events': '%d' % slip_events,
+        'slip_s': '%.1f' % slip_s,
+        'min_clearance_m': '%.2f' % nearest if nearest is not None else '',
+        'jerk_rms': '%.2f' % jrms,
+        'map_known': '%.3f' % (float(known) / total) if total else '',
+        'map_isolated': '%.3f' % (float(iso) / len(cells)) if cells else '',
+        '_jerk_n': jn,
+    }
+
+
+# ------------------------------------------------------------------ 采集
+class Collector(object):
+    """按话题收时间序列；rclpy 只在真正采集时才导入，--selftest 不依赖 ROS。"""
+
+    def __init__(self):
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+        from geometry_msgs.msg import PoseStamped, Twist
+        from nav_msgs.msg import OccupancyGrid, Odometry
+        from std_msgs.msg import String
+
+        rclpy.init()
+        self._node = Node('sandbox_bench')
+        self._rclpy = rclpy
+        self.series = {'truth': [], 'filtered': [], 'odom': [], 'cmd': [],
+                       'states': []}
+        self.map_msg = None
+        self._final_map = None
+        node = self._node
+        node.create_subscription(PoseStamped, '/sim/ground_truth',
+                                 self._on_truth, 10)
+        node.create_subscription(Odometry, '/odometry/filtered',
+                                 self._on_filtered, 10)
+        # mock 的 odom 是 BEST_EFFORT，用深度 10 的可靠订阅收不到（实测）
+        from rclpy.qos import qos_profile_sensor_data
+        node.create_subscription(Odometry, '/odom', self._on_odom,
+                                 qos_profile_sensor_data)
+        node.create_subscription(Twist, '/cmd_vel', self._on_cmd, 10)
+        node.create_subscription(String, '/slip/state', self._on_state, 20)
+        latched = False
+        try:
+            latched = (DurabilityPolicy.TRANSIENT_LOCAL,
+                       ReliabilityPolicy.RELIABLE)
+        except Exception:                                  # noqa: BLE001
+            latched = False
+        if latched:
+            qos = QoSProfile(depth=1)
+            qos.durability = latched[0]
+            qos.reliability = latched[1]
+            node.create_subscription(OccupancyGrid, '/map', self._on_map, qos)
+
+    # ---- 回调
+    def _on_truth(self, msg):
+        p = msg.pose.position
+        self.series['truth'].append((time.time(), p.x, p.y))
+
+    def _on_filtered(self, msg):
+        p = msg.pose.pose.position
+        self.series['filtered'].append((time.time(), p.x, p.y))
+
+    def _on_odom(self, msg):
+        p = msg.pose.pose.position
+        self.series['odom'].append((time.time(), p.x, p.y))
+
+    def _on_cmd(self, msg):
+        self.series['cmd'].append(
+            (time.time(), msg.linear.x, msg.angular.z))
+
+    def _on_state(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:                                  # noqa: BLE001
+            return
+        name = (data.get('trusted_state') or data.get('state') or 'S0')
+        name = str(name)
+        # S0 是正常态（可信状态机）；其它（S1~S4 / slip / recovery / failed）都算异常段
+        if name.upper() == 'S0' or name.lower() == 'normal':
+            name = 'normal'
+        self.series['states'].append((time.time(), name))
+
+    def _on_map(self, msg):
+        self.map_msg = msg
+
+    # ---- 运行
+    def spin(self, seconds):
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+        executor.add_node(self._node)
+        deadline = time.time() + seconds
+        try:
+            while time.time() < deadline:
+                executor.spin_once(timeout_sec=0.1)
+        finally:
+            executor.shutdown()
+            self._node.destroy_node()
+            self._rclpy.try_shutdown()
+
+    def result(self):
+        est = self.series['filtered']
+        src = 'filtered'
+        if not est:
+            est = self.series['odom']
+            src = 'odom'
+        series = {'truth': self.series['truth'], 'est': est,
+                  'cmd': self.series['cmd'], 'states': self.series['states']}
+        return src, series, self.map_msg
+
+
+# ------------------------------------------------------------------ 跑场景
+def _sim_root_env():
+    return (os.environ.get('MYBOT_SIM_HOME')
+            or os.path.join(os.path.expanduser('~'), 'mybot_sim'))
+
+
+def _sim_domain():
+    try:
+        with open(os.path.join(_sim_root_env(), 'sim.json'),
+                  encoding='utf-8') as fh:
+            return json.load(fh).get('domain')
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def _env():
+    env = dict(os.environ)
+    domain = _sim_domain()
+    if domain is not None:
+        env['ROS_DOMAIN_ID'] = str(domain)
+    return env
+
+
+def _simcore(*args):
+    cmd = [sys.executable, SIMCORE] + list(args)
+    return subprocess.run(cmd, env=_env()).returncode
+
+
+def run_once(scenario, seconds, warmup, no_run=False):
+    # 采集节点必须和场景在同一个 ROS_DOMAIN_ID 下，否则收不到任何话题
+    domain = _sim_domain()
+    if domain is not None:
+        os.environ['ROS_DOMAIN_ID'] = str(domain)
+    if not no_run:
+        rc = _simcore('run', scenario)
+        if rc != 0:
+            raise SystemExit('场景启动失败（rc=%s）' % rc)
+    time.sleep(warmup)
+    collector = Collector()
+    collector.spin(seconds)
+    if not no_run:
+        _simcore('stop')
+    return collector.result()
+
+
+def selftest():
+    truth = [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (2.0, 2.0, 0.0)]
+    est = [(0.0, 0.0, 0.0), (1.0, 1.1, 0.0), (2.0, 2.0, 0.0)]
+    errs = pose_errors(est, truth)
+    assert len(errs) == 3 and abs(errs[1] - 0.1) < 1e-6, errs
+    assert abs(rmse([0.0, 0.3, 0.4]) - math.sqrt((0.09 + 0.16) / 3)) < 1e-9
+    jrms, n = jerk_rms([(0.0, 0.0, 0.0), (0.1, 0.1, 0.0), (0.2, 0.2, 0.0),
+                        (0.3, 0.3, 0.0)])
+    assert n == 2 and jrms == 0.0, (jrms, n)
+    assert map_metrics([(0.0, 0.0), (0.0, 0.0)])[0] == 1
+    assert map_metrics([(0.0, 0.0), (0.05, 0.0), (0.0, 0.05)])[0] == 0
+    assert abs(clearance([(0.0, 0.0, 0.0)], [(0.3, 0.4)]) - 0.5) < 1e-6
+    row = summarize('s', 3, 'filtered',
+                    {'truth': truth, 'est': est,
+                     'cmd': [(0.0, 0.0, 0.0), (0.1, 0.1, 0.0)],
+                     'states': [(0.0, 'normal'), (1.0, 'slip'),
+                                (2.0, 'normal'), (3.0, 'slip')]},
+                    None)
+    assert row['slip_events'] == '2' and row['slip_s'] == '1.0', row
+    print('selftest ok')
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='bench')
+    parser.add_argument('--scenario', default='sim_slip.sh')
+    parser.add_argument('--seconds', type=int, default=30)
+    parser.add_argument('--warmup', type=float, default=6.0)
+    parser.add_argument('--csv', default='')
+    parser.add_argument('--no-run', action='store_true',
+                        help='场景已经在跑，只采集不再启停')
+    parser.add_argument('--selftest', action='store_true')
+    args = parser.parse_args()
+    if args.selftest:
+        selftest()
+        return 0
+    est_src, series, map_msg = run_once(args.scenario, args.seconds,
+                                        args.warmup, args.no_run)
+    row = summarize(args.scenario, args.seconds, est_src, series, map_msg)
+    print(' | '.join(COLUMNS))
+    print(' | '.join(str(row.get(k, '')) for k in COLUMNS))
+    if args.csv:
+        exists = os.path.exists(args.csv)
+        with open(args.csv, 'a', newline='', encoding='utf-8') as fh:
+            writer = csv.DictWriter(fh, fieldnames=COLUMNS, extrasaction='ignore')
+            if not exists:
+                writer.writeheader()
+            writer.writerow(row)
+        print('已追加到 %s' % args.csv)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

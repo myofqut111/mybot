@@ -173,4 +173,7 @@ class KeepoutThresholdTest(unittest.TestCase):
         body = src.split("def _record_slip_keepout(", 1)[1].split("\n    def ", 1)[0]
         # 老检测器开着时它自己会记，不能重复计数
         self.assertIn("slip_enabled", body)
+        # self._pose 是方法，不调它拿到的是绑定方法对象，pose[0] 会炸
+        self.assertIn("self._pose()", body)
+        self.assertNotIn("pose = self._pose\n", body)
 
