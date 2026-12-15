@@ -17,16 +17,29 @@ Visualization Manager:
     - Class: rviz_default_plugins/Map
       Name: Map
       Enabled: true
-      Alpha: 0.8
+      Alpha: 0.85
       Draw Behind: true
       Color Scheme: map
       Use Timestamp: false
       Topic:
         Depth: 1
-        Durability Policy: Transient Local
+        Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /map
+    - Class: rviz_default_plugins/Map
+      Name: Local Costmap
+      Enabled: true
+      Alpha: 0.35
+      Draw Behind: false
+      Color Scheme: costmap
+      Use Timestamp: false
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /local_costmap/costmap
     - Class: rviz_default_plugins/LaserScan
       Name: LaserScan
       Enabled: true
@@ -37,10 +50,10 @@ Visualization Manager:
         History Policy: Keep Last
         Depth: 5
       Style: Points
-      Size (Pixels): 3
+      Size (Pixels): 4
       Selectable: false
       Decay Time: 0
-      Color: 255; 40; 40
+      Color: 255; 60; 60
       Use rainbow: false
     - Class: rviz_default_plugins/RobotModel
       Name: RobotModel
@@ -71,8 +84,102 @@ Visualization Manager:
       Show Arrows: false
       Show Axes: true
       Show Names: false
-      Marker Scale: 0.4
+      Marker Scale: 0.35
       Update Interval: 0
+    - Class: rviz_default_plugins/Pose
+      Name: Robot Heading
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /sim/ground_truth
+      Shape: Arrow
+      Color: 0; 220; 255
+      Alpha: 1
+      Shaft Length: 0.35
+      Shaft Radius: 0.03
+      Head Length: 0.15
+      Head Radius: 0.06
+    - Class: rviz_default_plugins/Path
+      Name: Planned Path
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /plan
+      Line Style: Lines
+      Color: 40; 230; 90
+      Alpha: 1
+      Buffer Length: 1
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0.02
+    - Class: rviz_default_plugins/Path
+      Name: Truth Trajectory
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /sim/truth_path
+      Line Style: Lines
+      Color: 75; 170; 255
+      Alpha: 0.9
+      Buffer Length: 1
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0.01
+    - Class: rviz_default_plugins/Path
+      Name: Wheel Odom Trajectory
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /sim/odom_path
+      Line Style: Lines
+      Color: 255; 150; 40
+      Alpha: 0.9
+      Buffer Length: 1
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0.015
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Explore Frontiers
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /explore/frontiers
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Explore Blacklist
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /explore/blacklist
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Sim Status & Slip
+      Enabled: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /sim/markers
   Enabled: true
   Global Options:
     Fixed Frame: map
@@ -100,7 +207,7 @@ Visualization Manager:
     Current:
       Class: rviz_default_plugins/TopDownOrtho
       Name: Current View
-      Scale: 25
+      Scale: 55
       Target Frame: map
-      X: 0
-      Y: 0
+      X: 5.0
+      Y: 5.0

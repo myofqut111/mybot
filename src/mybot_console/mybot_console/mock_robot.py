@@ -19,13 +19,19 @@ import time
 import rclpy
 from geometry_msgs.msg import (PoseStamped, PoseWithCovarianceStamped,
                                TransformStamped, Twist)
-from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
 from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Float32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+
+try:
+    from visualization_msgs.msg import Marker, MarkerArray
+except ImportError:
+    Marker = None
+    MarkerArray = None
 
 from . import mock_world
 
@@ -46,6 +52,14 @@ def _sensor_qos():
         history=HistoryPolicy.KEEP_LAST,
         reliability=ReliabilityPolicy.BEST_EFFORT,
     )
+
+
+def _parse_bool_param(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 class MockRobot(Node):
@@ -69,6 +83,13 @@ class MockRobot(Node):
         # 区域打滑（"冰面"）：进矩形就滑，出矩形恢复。格式 "x1,y1,x2,y2"，空=不启用。
         self.declare_parameter('slip_zone', '')
         self.declare_parameter('slip_zone_ratio', 0.0)
+        # 沙盒建图/打滑场景隔离开关：与 slam_toolbox / Nav2 / slip_node 同跑时
+        # 关掉假车自带的 TF/Nav2/Costmap/AMCL，避免双广播者打架或吞掉导航目标。
+        self.declare_parameter('publish_map_tf', True)
+        self.declare_parameter('publish_odom_tf', True)
+        self.declare_parameter('enable_fake_nav', True)
+        self.declare_parameter('publish_costmaps', True)
+        self.declare_parameter('publish_amcl', True)
 
         self._tick_hz = max(1.0, float(self.get_parameter('tick_hz').value))
         self._scan_hz = max(0.5, float(self.get_parameter('scan_hz').value))
@@ -106,6 +127,11 @@ class MockRobot(Node):
                 self.get_logger().warn('slip_zone 解析失败（要 x1,y1,x2,y2）：%s' % zone_txt)
         self._slip_zone_ratio = min(1.0, max(0.0, float(
             self.get_parameter('slip_zone_ratio').value)))
+        self._map_tf_enabled = _parse_bool_param(self.get_parameter('publish_map_tf').value)
+        self._odom_tf_enabled = _parse_bool_param(self.get_parameter('publish_odom_tf').value)
+        self._fake_nav_enabled = _parse_bool_param(self.get_parameter('enable_fake_nav').value)
+        self._costmaps_enabled = _parse_bool_param(self.get_parameter('publish_costmaps').value)
+        self._amcl_enabled = _parse_bool_param(self.get_parameter('publish_amcl').value)
         self._started_at = time.monotonic()
         self._goal = None
         self._last_tick = time.monotonic()
@@ -124,6 +150,10 @@ class MockRobot(Node):
         self._path = []                  # 待跟随的路径点（世界坐标）
         self._nav_state = 'idle'         # idle / running / done / failed / canceled
         self._nav_detail = ''
+        self._current_slip_ratio = 0.0
+        self._truth_trail = [self._pose]
+        self._odom_trail = [self._odom_pose]
+        self._map_tick_count = 0
 
         # 假代价地图的参数：0.4 m 全局膨胀 + 4 m 局部窗口 0.2 m 膨胀
         self._inflate_cells = max(1, int(round(0.40 / self._resolution)))
@@ -152,30 +182,53 @@ class MockRobot(Node):
 
         # 假代价地图：验证阶段没有 nav2，而膨胀带是判断 RViz 对齐做没做对最直观的
         # 东西——缺了它，「代价地图」那个勾选框就永远是空的。
-        self._costmap_pub = self.create_publisher(
-            OccupancyGrid, 'global_costmap/costmap', _latched_qos())
-        self._local_costmap_pub = self.create_publisher(
-            OccupancyGrid, 'local_costmap/costmap', _latched_qos())
+        if self._costmaps_enabled:
+            self._costmap_pub = self.create_publisher(
+                OccupancyGrid, 'global_costmap/costmap', _latched_qos())
+            self._local_costmap_pub = self.create_publisher(
+                OccupancyGrid, 'local_costmap/costmap', _latched_qos())
+        else:
+            self._costmap_pub = None
+            self._local_costmap_pub = None
 
         # 假 AMCL：控制台的「定位」探针看的是 /amcl_pose。没有它，地图上有车却
         # 报「定位 ×（确认 AMCL 起来了）」，验证时很容易误判成真的没定位。
-        self._amcl_pub = self.create_publisher(
-            PoseWithCovarianceStamped, 'amcl_pose', 10)
+        if self._amcl_enabled:
+            self._amcl_pub = self.create_publisher(
+                PoseWithCovarianceStamped, 'amcl_pose', 10)
+        else:
+            self._amcl_pub = None
+
+        # RViz 沙盒可视化：真值/轮速轨迹、全局规划路径与打滑状态标记
+        self._truth_path_pub = self.create_publisher(Path, '/sim/truth_path', 10)
+        self._odom_path_pub = self.create_publisher(Path, '/sim/odom_path', 10)
+        if self._fake_nav_enabled:
+            self._plan_pub = self.create_publisher(Path, '/plan', 10)
+        else:
+            self._plan_pub = None
+        if MarkerArray is not None:
+            self._markers_pub = self.create_publisher(MarkerArray, '/sim/markers', 10)
+        else:
+            self._markers_pub = None
 
         self.create_subscription(Twist, 'cmd_vel', self._on_cmd, 10)
 
         self._publish_static_tf()
         self._publish_map()
-        # 全局代价只算一次：墙格不多，膨胀 0.4 m 也就几十万次操作
-        self._global_cost = mock_world.inflate(
-            self._data, self._w, self._h, self._inflate_cells)
-        self._publish_costmaps()
+        if self._costmaps_enabled:
+            # 全局代价只算一次：墙格不多，膨胀 0.4 m 也就几十万次操作
+            self._global_cost = mock_world.inflate(
+                self._data, self._w, self._h, self._inflate_cells)
+            self._publish_costmaps()
+        else:
+            self._global_cost = None
 
         self.create_timer(1.0 / self._tick_hz, self._tick)
         self.create_timer(1.0 / self._scan_hz, self._publish_scan)
+        self.create_timer(0.5, self._publish_viz)
         self.create_timer(1.0, self._slow)
 
-        self._nav_server = self._start_fake_nav()
+        self._nav_server = self._start_fake_nav() if self._fake_nav_enabled else None
 
         self.get_logger().info(
             'mock_robot ready: map %dx%d, tick %.0fHz, scan %.0fHz, '
@@ -248,6 +301,7 @@ class MockRobot(Node):
             self._nav_retries = 0
             self._nav_state = 'running'
             self._nav_detail = ''
+        self._publish_plan([(start[0], start[1])] + points)
         self.get_logger().info(
             'mock nav: 规划出 %d 个路径点' % len(cells))
 
@@ -289,6 +343,7 @@ class MockRobot(Node):
                 self._path = []
                 if self._nav_state == 'running':
                     self._nav_state = 'idle'
+            self._publish_plan([])
 
     # ------------------------------------------------------------ 发布
     def _publish_static_tf(self):
@@ -334,6 +389,8 @@ class MockRobot(Node):
 
     def _publish_costmaps(self):
         """发全局 + 局部代价地图，局部那张跟着车走。"""
+        if not self._costmaps_enabled or self._costmap_pub is None:
+            return
         self._costmap_pub.publish(self._make_grid(
             self._global_cost, self._w, self._h,
             self._meta['origin_x'], self._meta['origin_y']))
@@ -387,6 +444,7 @@ class MockRobot(Node):
         # 一次肉眼可见的"飞出去"（0.45 m/s × 0.5 s = 22 cm 的瞬移）。
         dt = min(0.15, max(0.0, now - self._last_tick))
         self._last_tick = now
+        replan_pts = None
         with self._lock:
             if self._path:
                 target = self._path[0]
@@ -410,6 +468,7 @@ class MockRobot(Node):
                 zx1, zy1, zx2, zy2 = self._slip_zone
                 if zx1 <= self._pose[0] <= zx2 and zy1 <= self._pose[1] <= zy2:
                     ratio = max(ratio, self._slip_zone_ratio)
+            self._current_slip_ratio = ratio
             new_pose, hit = mock_world.step_guarded(
                 self._pose, vx * (1.0 - ratio), wz, dt, self._blocked, self._w,
                 self._h, self._resolution, self._meta['origin_x'],
@@ -423,44 +482,67 @@ class MockRobot(Node):
                     if self._nav_retries <= 3 and self._replan():
                         self._nav_detail = ('撞到障碍后重新规划 (%d/3)'
                                             % self._nav_retries)
+                        replan_pts = [(new_pose[0], new_pose[1])] + list(self._path)
                     else:
                         self._nav_detail = ('被障碍挡住 (%.2f, %.2f)'
                                             % (self._pose[0], self._pose[1]))
                         self._nav_state = 'failed'
                         self._path = []
+                        replan_pts = []
             self._pose = new_pose
             pose = self._pose
             # 轮子版本：撞停也照转（这才是真车打滑的样子），不做碰撞检查
             self._odom_pose = mock_world.step(self._odom_pose, vx, wz, dt)
+            last_t = self._truth_trail[-1]
+            if math.hypot(pose[0] - last_t[0], pose[1] - last_t[1]) >= 0.05:
+                self._truth_trail.append(pose)
+                if len(self._truth_trail) > 1500:
+                    self._truth_trail.pop(0)
+            last_o = self._odom_trail[-1]
+            if math.hypot(self._odom_pose[0] - last_o[0],
+                          self._odom_pose[1] - last_o[1]) >= 0.05:
+                self._odom_trail.append(self._odom_pose)
+                if len(self._odom_trail) > 1500:
+                    self._odom_trail.pop(0)
+
+        if replan_pts is not None:
+            self._publish_plan(replan_pts)
 
         stamp = self.get_clock().now().to_msg()
         self._publish_tf(stamp, pose)
         self._publish_odom(stamp, self._odom_pose, vx, wz)
         self._publish_imu(stamp, wz)
         self._publish_ground_truth(stamp, pose)
-        self._publish_amcl(stamp, pose)
+        if self._amcl_enabled and self._amcl_pub is not None:
+            self._publish_amcl(stamp, pose)
 
     def _publish_tf(self, stamp, pose):
         x, y, yaw = pose
         quat = mock_world.quaternion_of_yaw(yaw)
+        transforms = []
 
-        odom = TransformStamped()
-        odom.header.stamp = stamp
-        odom.header.frame_id = 'odom'
-        odom.child_frame_id = 'base_link'
-        odom.transform.translation.x = x
-        odom.transform.translation.y = y
-        odom.transform.rotation.z = quat['z']
-        odom.transform.rotation.w = quat['w']
+        if self._odom_tf_enabled:
+            odom = TransformStamped()
+            odom.header.stamp = stamp
+            odom.header.frame_id = 'odom'
+            odom.child_frame_id = 'base_link'
+            odom.transform.translation.x = x
+            odom.transform.translation.y = y
+            odom.transform.rotation.z = quat['z']
+            odom.transform.rotation.w = quat['w']
+            transforms.append(odom)
 
-        # map -> odom 给个单位阵：假车没有定位误差，这样 TF 链是完整的
-        map_tf = TransformStamped()
-        map_tf.header.stamp = stamp
-        map_tf.header.frame_id = 'map'
-        map_tf.child_frame_id = 'odom'
-        map_tf.transform.rotation.w = 1.0
+        if self._map_tf_enabled:
+            # map -> odom 给个单位阵：假车没有定位误差，这样 TF 链是完整的
+            map_tf = TransformStamped()
+            map_tf.header.stamp = stamp
+            map_tf.header.frame_id = 'map'
+            map_tf.child_frame_id = 'odom'
+            map_tf.transform.rotation.w = 1.0
+            transforms.append(map_tf)
 
-        self._tf_pub.sendTransform([map_tf, odom])
+        if transforms:
+            self._tf_pub.sendTransform(transforms)
 
     def _publish_odom(self, stamp, pose, vx, wz):
         odom = Odometry()
@@ -563,7 +645,112 @@ class MockRobot(Node):
                        % ('RUNNING' if moving else 'IDLE',
                           'true' if moving else 'false'))
         self._status_pub.publish(status)
-        self._publish_costmaps()
+        if self._costmaps_enabled:
+            self._publish_costmaps()
+        self._map_tick_count += 1
+        # 周期重发 /map，让使用 Volatile QoS 的 RViz（兼容 slam_toolbox）随时能收到地图
+        if self._map_tick_count % 2 == 0:
+            self._publish_map()
+
+    def _build_path_msg(self, stamp, frame_id, poses):
+        msg = Path()
+        msg.header.stamp = stamp
+        msg.header.frame_id = frame_id
+        for item in poses:
+            ps = PoseStamped()
+            ps.header.stamp = stamp
+            ps.header.frame_id = frame_id
+            ps.pose.position.x = float(item[0])
+            ps.pose.position.y = float(item[1])
+            yaw = float(item[2]) if len(item) >= 3 else 0.0
+            quat = mock_world.quaternion_of_yaw(yaw)
+            ps.pose.orientation.z = quat['z']
+            ps.pose.orientation.w = quat['w']
+            msg.poses.append(ps)
+        return msg
+
+    def _publish_plan(self, points):
+        if self._plan_pub is None:
+            return
+        stamp = self.get_clock().now().to_msg()
+        self._plan_pub.publish(self._build_path_msg(stamp, 'map', points))
+
+    def _publish_viz(self):
+        with self._lock:
+            pose = self._pose
+            odom_pose = self._odom_pose
+            ratio = self._current_slip_ratio
+            truth_trail = list(self._truth_trail)
+            odom_trail = list(self._odom_trail)
+            slip_zone = self._slip_zone
+            zone_ratio = self._slip_zone_ratio
+        stamp = self.get_clock().now().to_msg()
+        self._truth_path_pub.publish(self._build_path_msg(stamp, 'map', truth_trail))
+        self._odom_path_pub.publish(self._build_path_msg(stamp, 'odom', odom_trail))
+        if self._markers_pub is None or Marker is None:
+            return
+
+        arr = MarkerArray()
+        label = Marker()
+        label.header.stamp = stamp
+        label.header.frame_id = 'map'
+        label.ns = 'sim_status'
+        label.id = 0
+        label.type = Marker.TEXT_VIEW_FACING
+        label.action = Marker.ADD
+        label.pose.position.x = float(pose[0])
+        label.pose.position.y = float(pose[1])
+        label.pose.position.z = 0.38
+        label.pose.orientation.w = 1.0
+        label.scale.z = 0.22
+        if ratio > 0.01:
+            label.text = 'SLIP %d%%' % int(round(ratio * 100))
+            label.color.r, label.color.g, label.color.b, label.color.a = 1.0, 0.25, 0.25, 1.0
+        else:
+            label.text = 'NORMAL'
+            label.color.r, label.color.g, label.color.b, label.color.a = 0.3, 0.95, 0.45, 1.0
+        arr.markers.append(label)
+
+        ghost = Marker()
+        ghost.header.stamp = stamp
+        ghost.header.frame_id = 'odom'
+        ghost.ns = 'sim_status'
+        ghost.id = 1
+        ghost.type = Marker.CYLINDER
+        if math.hypot(odom_pose[0] - pose[0], odom_pose[1] - pose[1]) > 0.08:
+            ghost.action = Marker.ADD
+            ghost.pose.position.x = float(odom_pose[0])
+            ghost.pose.position.y = float(odom_pose[1])
+            ghost.pose.position.z = 0.05
+            ghost.pose.orientation.w = 1.0
+            ghost.scale.x = 0.22
+            ghost.scale.y = 0.22
+            ghost.scale.z = 0.10
+            ghost.color.r, ghost.color.g, ghost.color.b, ghost.color.a = 1.0, 0.55, 0.15, 0.45
+        else:
+            ghost.action = Marker.DELETE
+        arr.markers.append(ghost)
+
+        if slip_zone is not None and zone_ratio > 0.0:
+            zx1, zy1, zx2, zy2 = slip_zone
+            zone_m = Marker()
+            zone_m.header.stamp = stamp
+            zone_m.header.frame_id = 'map'
+            zone_m.ns = 'sim_status'
+            zone_m.id = 2
+            zone_m.type = Marker.CUBE
+            zone_m.action = Marker.ADD
+            zone_m.pose.position.x = 0.5 * (zx1 + zx2)
+            zone_m.pose.position.y = 0.5 * (zy1 + zy2)
+            zone_m.pose.position.z = 0.01
+            zone_m.pose.orientation.w = 1.0
+            zone_m.scale.x = max(0.05, zx2 - zx1)
+            zone_m.scale.y = max(0.05, zy2 - zy1)
+            zone_m.scale.z = 0.02
+            zone_m.color.r, zone_m.color.g, zone_m.color.b, zone_m.color.a = 0.1, 0.85, 0.95, 0.25
+            arr.markers.append(zone_m)
+
+        self._markers_pub.publish(arr)
 
 
 def main(args=None):

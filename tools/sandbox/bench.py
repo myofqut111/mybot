@@ -144,12 +144,17 @@ def clearance(truth, cells):
     return best
 
 
-def summarize(scenario, seconds, est_src, series, map_msg):
+def summarize(scenario, seconds, est_src, series, map_msg, end_ts=None):
     """把采集到的序列算成一行（dict）。series = {truth, est, cmd, states}。"""
     truth = _sorted(series.get('truth') or [])
     est = _sorted(series.get('est') or [])
     errors = pose_errors(est, truth)
     states = _sorted(series.get('states') or [])
+    if end_ts is None:
+        end_ts = series.get('_end_ts')
+    if end_ts is None:
+        tail = [seq[-1][0] for seq in (truth, est, series.get('cmd') or [], states) if seq]
+        end_ts = max(tail) if tail else None
     slip_events, slip_s, last_state, prev_t = 0, 0.0, 'normal', None
     for t, name in states:
         if name != 'normal' and last_state == 'normal':
@@ -157,6 +162,8 @@ def summarize(scenario, seconds, est_src, series, map_msg):
         if prev_t is not None and last_state != 'normal':
             slip_s += max(0.0, t - prev_t)
         last_state, prev_t = name, t
+    if prev_t is not None and last_state != 'normal' and end_ts is not None and end_ts > prev_t:
+        slip_s += end_ts - prev_t
     jrms, jn = jerk_rms(series.get('cmd') or [])
     cells, known, total, iso = [], 0, 0, 0
     if map_msg is not None:
@@ -204,17 +211,20 @@ class Collector(object):
         rclpy.init()
         self._node = Node('sandbox_bench')
         self._rclpy = rclpy
-        self.series = {'truth': [], 'filtered': [], 'odom': [], 'cmd': [],
-                       'states': []}
+        self.series = {'truth': [], 'filtered': [], 'guarded': [], 'odom': [],
+                       'cmd': [], 'states': []}
         self.map_msg = None
+        self._end_ts = None
         self._final_map = None
         node = self._node
         node.create_subscription(PoseStamped, '/sim/ground_truth',
                                  self._on_truth, 10)
         node.create_subscription(Odometry, '/odometry/filtered',
                                  self._on_filtered, 10)
-        # mock 的 odom 是 BEST_EFFORT，用深度 10 的可靠订阅收不到（实测）
+        # 使用 qos_profile_sensor_data 同时兼容 RELIABLE 与 BEST_EFFORT 发布者
         from rclpy.qos import qos_profile_sensor_data
+        node.create_subscription(Odometry, '/odom_guarded', self._on_guarded,
+                                 qos_profile_sensor_data)
         node.create_subscription(Odometry, '/odom', self._on_odom,
                                  qos_profile_sensor_data)
         node.create_subscription(Twist, '/cmd_vel', self._on_cmd, 10)
@@ -239,6 +249,10 @@ class Collector(object):
     def _on_filtered(self, msg):
         p = msg.pose.pose.position
         self.series['filtered'].append((time.time(), p.x, p.y))
+
+    def _on_guarded(self, msg):
+        p = msg.pose.pose.position
+        self.series['guarded'].append((time.time(), p.x, p.y))
 
     def _on_odom(self, msg):
         p = msg.pose.pose.position
@@ -273,24 +287,43 @@ class Collector(object):
             while time.time() < deadline:
                 executor.spin_once(timeout_sec=0.1)
         finally:
+            self._end_ts = time.time()
             executor.shutdown()
             self._node.destroy_node()
             self._rclpy.try_shutdown()
 
     def result(self):
-        est = self.series['filtered']
-        src = 'filtered'
-        if not est:
-            est = self.series['odom']
-            src = 'odom'
-        series = {'truth': self.series['truth'], 'est': est,
-                  'cmd': self.series['cmd'], 'states': self.series['states']}
+        src, series = select_est_series(self.series)
+        series['_end_ts'] = self._end_ts
         return src, series, self.map_msg
+
+
+def select_est_series(series):
+    """按优先级挑选估计位姿：filtered > guarded > odom（避免单条杂讯压过完整序列）。"""
+    filtered = series.get('filtered') or []
+    guarded = series.get('guarded') or []
+    odom = series.get('odom') or []
+    if len(filtered) >= 2:
+        src, est = 'filtered', filtered
+    elif len(guarded) >= 2:
+        src, est = 'odom_guarded', guarded
+    elif len(odom) >= 2:
+        src, est = 'odom', odom
+    elif filtered:
+        src, est = 'filtered', filtered
+    elif guarded:
+        src, est = 'odom_guarded', guarded
+    else:
+        src, est = 'odom', odom
+    out = {'truth': series.get('truth') or [], 'est': est,
+           'cmd': series.get('cmd') or [], 'states': series.get('states') or []}
+    return src, out
 
 
 # ------------------------------------------------------------------ 跑场景
 def _sim_root_env():
-    return (os.environ.get('MYBOT_SIM_HOME')
+    return (os.environ.get('MYBOT_SIM_ROOT')
+            or os.environ.get('MYBOT_SIM_HOME')
             or os.path.join(os.path.expanduser('~'), 'mybot_sim'))
 
 
@@ -325,12 +358,14 @@ def run_once(scenario, seconds, warmup, no_run=False):
         rc = _simcore('run', scenario)
         if rc != 0:
             raise SystemExit('场景启动失败（rc=%s）' % rc)
-    time.sleep(warmup)
-    collector = Collector()
-    collector.spin(seconds)
-    if not no_run:
-        _simcore('stop')
-    return collector.result()
+    try:
+        time.sleep(warmup)
+        collector = Collector()
+        collector.spin(seconds)
+        return collector.result()
+    finally:
+        if not no_run:
+            _simcore('stop')
 
 
 def selftest():
@@ -352,6 +387,15 @@ def selftest():
                                 (2.0, 'normal'), (3.0, 'slip')]},
                     None)
     assert row['slip_events'] == '2' and row['slip_s'] == '1.0', row
+    row_tail = summarize('s', 5, 'odom_guarded',
+                         {'truth': [(0.0, 0.0, 0.0), (5.0, 1.0, 0.0)],
+                          'est': [(0.0, 0.0, 0.0), (5.0, 1.0, 0.0)],
+                          'cmd': [],
+                          'states': [(0.0, 'normal'), (1.0, 'slip')]},
+                         None)
+    assert row_tail['slip_events'] == '1' and row_tail['slip_s'] == '4.0', row_tail
+    src_g, _ = select_est_series({'filtered': [], 'guarded': [(1.0, 0.0, 0.0)], 'odom': [(1.0, 1.0, 1.0)]})
+    assert src_g == 'odom_guarded', src_g
     print('selftest ok')
 
 

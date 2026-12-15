@@ -35,6 +35,51 @@ class MockSlipTest(unittest.TestCase):
             src)
         self.assertIn("self._publish_odom(stamp, self._odom_pose, vx, wz)", src)
 
+    def test_sandbox_isolation_params_declared_and_guarded(self):
+        import ast
+        src = _read()
+        for param in (
+            'publish_map_tf',
+            'publish_odom_tf',
+            'enable_fake_nav',
+            'publish_costmaps',
+            'publish_amcl',
+        ):
+            self.assertIn(
+                "declare_parameter('%s', True)" % param,
+                src,
+            )
+        self.assertIn("if self._odom_tf_enabled:", src)
+        self.assertIn("if self._map_tf_enabled:", src)
+        self.assertIn("if self._costmaps_enabled", src)
+        self.assertIn("if self._amcl_enabled", src)
+        self.assertIn("if self._fake_nav_enabled", src)
+
+        # 确保 MockRobot 上没有实例属性与方法同名（防止类似 _publish_amcl 被 bool 覆盖）
+        tree = ast.parse(src)
+        mock_cls = next(
+            n for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == 'MockRobot'
+        )
+        methods = {n.name for n in mock_cls.body if isinstance(n, ast.FunctionDef)}
+        attrs = set()
+        for node in ast.walk(mock_cls):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if (isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == 'self'):
+                        attrs.add(tgt.attr)
+        self.assertEqual(methods & attrs, set(),
+                         'MockRobot 实例属性与方法同名冲突：%s' % (methods & attrs))
+
+    def test_rviz_viz_publishers_declared(self):
+        src = _read()
+        for topic in ('/sim/truth_path', '/sim/odom_path', '/plan', '/sim/markers'):
+            self.assertIn(topic, src)
+        self.assertIn('self._publish_viz', src)
+        self.assertIn('self._publish_map()', src)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -21,9 +21,12 @@ import os
 import random
 import time
 
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+try:
+    import rclpy
+    from rclpy.node import Node
+except ImportError:
+    rclpy = None
+    Node = object
 
 TYPE_TABLE = {
     "scan": ("sensor_msgs.msg", "LaserScan"),
@@ -33,6 +36,19 @@ TYPE_TABLE = {
     "pose": ("geometry_msgs.msg", "PoseStamped"),
     "cmd_vel": ("geometry_msgs.msg", "Twist"),
 }
+
+
+def topic_key(topic):
+    return topic.rstrip("/").rsplit("/", 1)[-1]
+
+
+def type_key(key):
+    """scan_raw -> scan：类型表按基础名登记。"""
+    return key[:-4] if key.endswith("_raw") else key
+
+
+def format_missing_raw_warning(topic):
+    return "没有收到 %s：场景里要把发布者 remap 到 _raw 才有数据" % topic
 
 
 def load_fault_modules(directory):
@@ -57,11 +73,12 @@ def load_fault_modules(directory):
 
 
 class Ctx:
-    """给故障脚本的小工具：随机数 + 延迟队列。"""
+    """给故障脚本的小工具：随机数 + 有界延迟队列。"""
 
-    def __init__(self):
+    def __init__(self, max_pending=200):
         self.current_key = ""
         self.pending = []           # [(due_ts, topic_key, msg)]
+        self._max_pending = max(1, int(max_pending))
 
     def random(self):
         return random.random()
@@ -69,6 +86,9 @@ class Ctx:
     def delay(self, msg, seconds):
         if seconds <= 0:
             return msg
+        if len(self.pending) >= self._max_pending:
+            idx = next((i for i, item in enumerate(self.pending) if item[1] == self.current_key), 0)
+            self.pending.pop(idx)
         self.pending.append((time.time() + seconds, self.current_key, msg))
         return None                 # 现在不发，到点了由桥统一发
 
@@ -79,9 +99,16 @@ class Ctx:
         self.pending = keep
         return ready
 
+    def clear_key(self, key):
+        if not self.pending:
+            return
+        self.pending = [item for item in self.pending if item[1] != key]
+
 
 class FaultBridge(Node):
     def __init__(self):
+        if rclpy is None:
+            raise RuntimeError("未安装 rclpy，无法启动 FaultBridge 节点")
         super().__init__("fault_bridge")
         self.declare_parameter("root", os.path.expanduser("~/mybot_sim"))
         self.declare_parameter("guard_s", 3.0)
@@ -91,13 +118,16 @@ class FaultBridge(Node):
         self._guard_s = float(self.get_parameter("guard_s").value)
 
         self._modules, self._errors = load_fault_modules(self._faults_dir)
+        self._dir_stamp = self._dir_snapshot()
         self._active = {}
         self._stamp = 0.0
         self._ctx = Ctx()
         self._pubs = {}             # topic_key -> publisher
         self._subs = {}             # topic_key -> subscription
+        self._topics = {}           # topic_key -> input topic name (e.g. /scan_raw)
         self._last_rx = {}          # topic_key -> ts
         self._warned = set()
+        self._err_warn_at = {}      # fault_name -> last warn ts
         self._counts = {}           # topic_key -> [recv, sent, dropped]
 
         self._reload(force=True)
@@ -110,6 +140,20 @@ class FaultBridge(Node):
                                % (len(self._modules), sorted(self._active) or "无"))
 
     # ---------------------------------------------------------- 配置
+    def _dir_snapshot(self):
+        snap = {}
+        if not os.path.isdir(self._faults_dir):
+            return snap
+        for name in sorted(os.listdir(self._faults_dir)):
+            if not name.endswith(".py") or name.startswith("_"):
+                continue
+            path = os.path.join(self._faults_dir, name)
+            try:
+                snap[name] = os.path.getmtime(path)
+            except OSError:
+                pass
+        return snap
+
     def _read_active(self):
         try:
             with open(self._faults_file, encoding="utf-8") as fh:
@@ -126,19 +170,25 @@ class FaultBridge(Node):
         if not force and stamp == self._stamp:
             return
         self._stamp = stamp
+        prev = self._active
         active = self._read_active()
-        if active != self._active:
+        if active != prev:
+            disabled = set(prev) - set(active)
+            for name in disabled:
+                mod = self._modules.get(name)
+                t = getattr(mod, "TOPIC", "") if mod else ""
+                if t:
+                    self._ctx.clear_key(topic_key(t))
             self._active = active
             self.get_logger().info("启用故障：%s" % (active or "无"))
         self._ensure_pipeline()
 
     def _topic_key(self, topic):
-        return topic.rstrip("/").rsplit("/", 1)[-1]
+        return topic_key(topic)
 
     @staticmethod
     def _type_key(key):
-        """scan_raw -> scan：类型表按基础名登记。"""
-        return key[:-4] if key.endswith("_raw") else key
+        return type_key(key)
 
     def _ensure_pipeline(self):
         """为每个可能被注入的 topic 建好 _raw 订阅与正式话题发布器。"""
@@ -147,7 +197,8 @@ class FaultBridge(Node):
             if getattr(module, "TOPIC", ""):
                 wanted.add(module.TOPIC)
         for name in self._active:
-            topic = getattr(self._modules[name], "TOPIC", "")
+            mod = self._modules.get(name)
+            topic = getattr(mod, "TOPIC", "") if mod else ""
             if topic:
                 wanted.add(topic)
         for topic in wanted:
@@ -164,6 +215,7 @@ class FaultBridge(Node):
             self._pubs[key] = self.create_publisher(msg_cls, out, 10)
             self._subs[key] = self.create_subscription(
                 msg_cls, topic, lambda msg, k=key: self._on_raw(k, msg), 10)
+            self._topics[key] = topic
             self._counts[key] = [0, 0, 0]
             self.get_logger().info("管线：%s -> %s（%s）"
                                    % (topic, out, msg_cls.__name__))
@@ -179,6 +231,7 @@ class FaultBridge(Node):
     # ---------------------------------------------------------- 数据面
     def _on_raw(self, key, msg):
         self._last_rx[key] = time.time()
+        self._warned.discard(key)
         self._counts[key][0] += 1
         out = msg
         for name in list(self._active):
@@ -190,8 +243,12 @@ class FaultBridge(Node):
             self._ctx.current_key = key
             try:
                 out = module.inject(out, args, self._ctx)
+                self._err_warn_at.pop(name, None)
             except Exception as error:                 # noqa: BLE001
-                self.get_logger().warn("故障 %s 执行出错（本次直通）：%s" % (name, error))
+                now = time.time()
+                if now - self._err_warn_at.get(name, 0.0) >= 5.0:
+                    self._err_warn_at[name] = now
+                    self.get_logger().warn("故障 %s 执行出错（本次直通）：%s" % (name, error))
                 out = msg
             if out is None:
                 self._counts[key][2] += 1
@@ -212,6 +269,17 @@ class FaultBridge(Node):
             self._publish(key, msg)
 
     def _watch(self):
+        snap = self._dir_snapshot()
+        if snap != self._dir_stamp:
+            self._dir_stamp = snap
+            prev_errs = dict(self._errors)
+            self._modules, self._errors = load_fault_modules(self._faults_dir)
+            for name, error in self._errors.items():
+                if prev_errs.get(name) != error:
+                    self.get_logger().warn("故障脚本 %s 载入失败：%s" % (name, error))
+            self.get_logger().info("已热重载故障脚本（%d 个可用）" % len(self._modules))
+            self._reload(force=True)
+            return
         self._reload()
 
     def _guard(self):
@@ -220,13 +288,15 @@ class FaultBridge(Node):
             last = self._last_rx.get(key, 0.0)
             if now - last > 2 * self._guard_s and key not in self._warned:
                 self._warned.add(key)
-                self.get_logger().warn(
-                    "没有收到 /%s_raw：场景里要把发布者 remap 到 _raw 才有数据" % key)
+                raw_topic = self._topics.get(key, "/" + key)
+                self.get_logger().warn(format_missing_raw_warning(raw_topic))
         for key, (recv, sent, dropped) in self._counts.items():
             self.get_logger().debug("%s 收 %d 发 %d 丢 %d" % (key, recv, sent, dropped))
 
 
 def main():
+    if rclpy is None:
+        raise SystemExit("未安装 rclpy，无法运行 fault_bridge")
     rclpy.init()
     node = FaultBridge()
     try:

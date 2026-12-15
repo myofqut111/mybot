@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""沙盒回归单测（不依赖 ROS，Windows / Linux 均可直接跑）。"""
+import glob
+import importlib
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+
+SANDBOX_DIR = os.path.dirname(os.path.abspath(__file__))
+if SANDBOX_DIR not in sys.path:
+    sys.path.insert(0, SANDBOX_DIR)
+
+import bench
+import fault_bridge
+import sim_gui
+import simcore
+
+
+class SandboxTempMixin:
+    def _mk_root(self):
+        root = tempfile.mkdtemp(prefix="mybot_sim_test_")
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        return root
+
+    def _patch_simcore_root(self, root):
+        orig_root = simcore.ROOT
+        orig_ws = simcore.WS
+        orig_state = simcore.STATE
+        simcore.ROOT = root
+        simcore.WS = os.path.join(root, "ws")
+        simcore.STATE = os.path.join(root, "sim.json")
+
+        def _restore():
+            simcore.ROOT = orig_root
+            simcore.WS = orig_ws
+            simcore.STATE = orig_state
+
+        self.addCleanup(_restore)
+        return root
+
+
+class SimcoreTest(SandboxTempMixin, unittest.TestCase):
+    def test_env_root_resolution_prefers_mybot_sim_root(self):
+        orig_env = dict(os.environ)
+        try:
+            os.environ["MYBOT_SIM_ROOT"] = "/tmp/root_a"
+            os.environ["MYBOT_SIM_HOME"] = "/tmp/home_b"
+            reloaded = importlib.reload(simcore)
+            self.assertEqual(reloaded.ROOT, "/tmp/root_a")
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+            importlib.reload(simcore)
+
+    def test_write_templates_and_list_scenarios(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        simcore.write_templates()
+        names = [s["name"] for s in simcore.list_scenarios()]
+        for expected in (
+            "sim_explore.sh",
+            "sim_explore_slip.sh",
+            "sim_mapping.sh",
+            "sim_mapping_slip.sh",
+            "sim_slip.sh",
+        ):
+            self.assertIn(expected, names)
+
+    def test_templates_wire_overlay_config_and_isolation(self):
+        t = simcore.TEMPLATES
+        for name in (
+            "scenarios/sim_explore.sh",
+            "scenarios/sim_explore_slip.sh",
+            "scenarios/sim_mapping.sh",
+            "scenarios/sim_mapping_slip.sh",
+            "scenarios/sim_slip.sh",
+        ):
+            script = t[name]
+            self.assertIn('fishbot_full_ws/install/setup.bash', script)
+            self.assertIn('$MYBOT_SIM_ROOT/ws/install/local_setup.bash', script)
+
+        self.assertIn('--params-file "$MYBOT_SIM_ROOT/config/explore.yaml"',
+                      t["scenarios/sim_explore.sh"])
+        self.assertIn('-p slip_ratio:=0.8', t["scenarios/sim_explore_slip.sh"])
+        self.assertIn('-p slip_enabled:=true', t["scenarios/sim_explore_slip.sh"])
+
+        for mapping_scn in ("scenarios/sim_mapping.sh", "scenarios/sim_mapping_slip.sh"):
+            script = t[mapping_scn]
+            for flag in (
+                "publish_map_tf:=false",
+                "publish_odom_tf:=false",
+                "enable_fake_nav:=false",
+                "publish_costmaps:=false",
+                "publish_amcl:=false",
+                'explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml"',
+            ):
+                self.assertIn(flag, script, "%s missing %s" % (mapping_scn, flag))
+
+        self.assertIn("-r /scan:=/scan_raw", t["scenarios/sim_slip.sh"])
+        self.assertIn("fault_bridge.py", t["scenarios/sim_slip.sh"])
+        self.assertIn("urdf2tf.launch.py", t["scenarios/sim_slip.sh"])
+        for scn in ("scenarios/sim_explore.sh", "scenarios/sim_explore_slip.sh"):
+            self.assertIn("blocked_file:=", t[scn])
+            self.assertIn("publish_map_topic:=/map", t[scn])
+            self.assertIn("-r /map:=/mock/map", t[scn])
+
+    def test_list_faults_uses_ast_without_executing_side_effects(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        marker = os.path.join(root, "executed.txt")
+        fault_path = os.path.join(root, "faults", "evil.py")
+        with open(fault_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'LABEL = "安全测试"\n'
+                'TOPIC = "/scan_raw"\n'
+                'ARGS = {"rate": 0.5}\n'
+                'open(%r, "w").write("boom")\n'
+                'def inject(msg, args, ctx):\n'
+                '    return msg\n' % marker
+            )
+        bad_path = os.path.join(root, "faults", "broken.py")
+        with open(bad_path, "w", encoding="utf-8") as fh:
+            fh.write("def inject(:\n")
+
+        items = {item["name"]: item for item in simcore.list_faults()}
+        self.assertFalse(os.path.exists(marker), "list_faults 不应执行模块顶层代码")
+        self.assertEqual(items["evil"]["label"], "安全测试")
+        self.assertEqual(items["evil"]["args"], {"rate": 0.5})
+        self.assertIn("SyntaxError", items["broken"]["error"])
+
+    def test_list_params_and_set_param_types_and_atomic(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        cfg = os.path.join(root, "config", "test.yaml")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write(
+                "explore_node:\n"
+                "  ros__parameters:\n"
+                "    flag: true\n"
+                "    count: 10\n"
+                "    gain: 0.5\n"
+                "    name: demo\n"
+                "    items: [1, 2]\n"
+            )
+        rows = simcore.list_params()
+        kinds = {r["path"]: r["kind"] for r in rows}
+        self.assertEqual(kinds["explore_node.ros__parameters.flag"], "bool")
+        self.assertEqual(kinds["explore_node.ros__parameters.count"], "number")
+        self.assertEqual(kinds["explore_node.ros__parameters.gain"], "number")
+        self.assertEqual(kinds["explore_node.ros__parameters.name"], "text")
+        self.assertEqual(kinds["explore_node.ros__parameters.items"], "complex")
+
+        self.assertEqual(simcore.set_param("test.yaml", "explore_node.ros__parameters.flag", "false"), (True, False))
+        self.assertEqual(simcore.set_param("test.yaml", "explore_node.ros__parameters.count", "25"), (10, 25))
+        self.assertEqual(simcore.set_param("test.yaml", "explore_node.ros__parameters.gain", "1.25"), (0.5, 1.25))
+        self.assertEqual(simcore.set_param("test.yaml", "explore_node.ros__parameters.name", "next"), ("demo", "next"))
+        with self.assertRaises(ValueError):
+            simcore.set_param("test.yaml", "explore_node.ros__parameters.count", "3.5")
+        with self.assertRaises(ValueError):
+            simcore.set_param("test.yaml", "explore_node.ros__parameters.flag", "maybe")
+        with self.assertRaises(ValueError):
+            simcore.set_param("test.yaml", "explore_node.ros__parameters.gain", "nan")
+        with self.assertRaises(ValueError):
+            simcore.set_param("test.yaml", "explore_node.ros__parameters.gain", "inf")
+
+    def test_snapshot_writes_effective_params_run_and_faults(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        with open(os.path.join(root, "config", "a.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("k: 1\n")
+        with open(os.path.join(root, "faults.json"), "w", encoding="utf-8") as fh:
+            json.dump({"drop": {"rate": 0.2}}, fh)
+        log_dir = os.path.join(root, "logs", "run1")
+        os.makedirs(log_dir)
+        simcore._snapshot({"domain": 42, "http_port": 8180}, log_dir, "sim_explore.sh")
+
+        self.assertTrue(os.path.exists(os.path.join(log_dir, "effective_params.yaml")))
+        self.assertTrue(os.path.exists(os.path.join(log_dir, "run.json")))
+        with open(os.path.join(log_dir, "faults.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"drop": {"rate": 0.2}})
+
+    def test_build_scenario_command_and_no_symlink_install(self):
+        self.assertEqual(simcore.build_scenario_command("/tmp/a.sh", 42), ["bash", "/tmp/a.sh"])
+        launch_cmd = simcore.build_scenario_command("/tmp/x.launch.py", 44)
+        self.assertEqual(launch_cmd[:2], ["bash", "-c"])
+        self.assertIn("ROS_DOMAIN_ID=44", launch_cmd[2])
+        self.assertIn("ros2 launch", launch_cmd[2])
+        self.assertEqual(launch_cmd[4], "/tmp/x.launch.py")
+        py_cmd = simcore.build_scenario_command("/tmp/y.py", 42)
+        self.assertEqual(py_cmd, [sys.executable, "/tmp/y.py"])
+
+        build_str = simcore.build_command_string("/tmp/ws", 43, ["fishbot_explore"])
+        self.assertNotIn("--symlink-install", build_str)
+        self.assertIn("--packages-select fishbot_explore", build_str)
+        self.assertIn("ROS_DOMAIN_ID=43", build_str)
+
+    def test_ros_env_prefix_has_valid_shell_syntax(self):
+        prefix = simcore.ros_env_prefix(42)
+        self.assertNotIn("then;", prefix)
+        self.assertNotIn("fi;", prefix)
+        self.assertIn("\nexport ROS_DOMAIN_ID=42", prefix)
+        bash = shutil.which("bash")
+        if bash:
+            import subprocess
+            res = subprocess.run([bash, "-n", "-c", prefix + "\nexec rviz2"],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_build_rviz_command_uses_sandbox_config_and_domain(self):
+        cmd = simcore.build_rviz_command(47)
+        self.assertEqual(cmd[:2], ["bash", "-c"])
+        self.assertIn("ROS_DOMAIN_ID=47", cmd[2])
+        self.assertIn("sandbox.rviz", cmd[2])
+        self.assertIn("exec rviz2", cmd[2])
+
+    def test_do_run_rejects_path_traversal(self):
+        self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        with self.assertRaises(SystemExit):
+            simcore.do_run(types.SimpleNamespace(scenario="../evil.sh"))
+
+
+class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
+    def _load_template_module(self, root, rel):
+        path = os.path.join(root, rel)
+        with open(path, encoding="utf-8") as fh:
+            code = compile(fh.read(), path, "exec")
+        ns = {}
+        exec(code, ns)
+        return types.SimpleNamespace(**ns)
+
+    def test_load_fault_modules_and_ctx_bounds(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        simcore.write_templates()
+        mods, errs = fault_bridge.load_fault_modules(os.path.join(root, "faults"))
+        self.assertEqual(errs, {})
+        self.assertEqual(sorted(mods.keys()), ["delay", "drop", "noise", "spike"])
+
+        ctx = fault_bridge.Ctx(max_pending=3)
+        ctx.current_key = "odom_raw"
+        self.assertIsNone(ctx.delay("keep_odom", 0.01))
+        ctx.current_key = "scan_raw"
+        for i in range(3):
+            self.assertIsNone(ctx.delay(i, 0.01))
+        self.assertEqual(len(ctx.pending), 3)
+        self.assertEqual([item[2] for item in ctx.pending], ["keep_odom", 1, 2])
+        ctx.clear_key("scan_raw")
+        self.assertEqual([item[2] for item in ctx.pending], ["keep_odom"])
+
+    def test_drop_cut_s_and_noise_clamping(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        simcore.write_templates()
+        drop_mod = self._load_template_module(root, "faults/drop.py")
+        noise_mod = self._load_template_module(root, "faults/noise.py")
+        ctx = fault_bridge.Ctx()
+
+        # cut_s > 0 with rate == 0 triggers sustained blackout window
+        self.assertIsNone(drop_mod.inject("scan", {"rate": 0.0, "cut_s": 0.5}, ctx))
+        self.assertIsNone(drop_mod.inject("scan", {"rate": 0.0, "cut_s": 0.5}, ctx))
+
+        msg = types.SimpleNamespace(
+            range_min=0.12,
+            range_max=8.0,
+            ranges=[0.12, 8.0, float("inf"), float("nan"), 1.5],
+        )
+        out = noise_mod.inject(msg, {"sigma": 100.0}, ctx)
+        self.assertTrue(math.isinf(out.ranges[2]))
+        self.assertTrue(math.isnan(out.ranges[3]))
+        for idx in (0, 1, 4):
+            self.assertGreaterEqual(out.ranges[idx], 0.12)
+            self.assertLessEqual(out.ranges[idx], 8.0)
+
+    def test_missing_raw_warning_has_no_double_raw(self):
+        msg = fault_bridge.format_missing_raw_warning("/scan_raw")
+        self.assertIn("/scan_raw", msg)
+        self.assertNotIn("_raw_raw", msg)
+
+
+class BenchTest(unittest.TestCase):
+    def test_sim_root_env_and_est_priority(self):
+        orig = dict(os.environ)
+        try:
+            os.environ["MYBOT_SIM_ROOT"] = "/tmp/sim_root"
+            os.environ["MYBOT_SIM_HOME"] = "/tmp/sim_home"
+            self.assertEqual(bench._sim_root_env(), "/tmp/sim_root")
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+
+        src, _ = bench.select_est_series({
+            "truth": [(1.0, 0.0, 0.0)],
+            "filtered": [],
+            "guarded": [(1.0, 0.1, 0.0)],
+            "odom": [(1.0, 0.5, 0.0)],
+        })
+        self.assertEqual(src, "odom_guarded")
+
+    def test_summarize_trailing_slip_and_selftest(self):
+        bench.selftest()
+        row = bench.summarize(
+            "sim_slip.sh",
+            10,
+            "odom_guarded",
+            {
+                "truth": [(0.0, 0.0, 0.0), (10.0, 1.0, 0.0)],
+                "est": [(0.0, 0.0, 0.0), (10.0, 1.0, 0.0)],
+                "cmd": [],
+                "states": [(0.0, "normal"), (2.5, "S2")],
+            },
+            None,
+        )
+        self.assertEqual(row["slip_events"], "1")
+        self.assertEqual(row["slip_s"], "7.5")
+
+
+class SimGuiStaticTest(unittest.TestCase):
+    def test_sources_and_log_classification(self):
+        self.assertEqual(sim_gui.SOURCES[0], "全部")
+        self.assertEqual(sim_gui.classify_log_line("[fault_bridge] 管线 /scan_raw -> /scan"), "注入")
+        self.assertEqual(sim_gui.classify_log_line("[slip_node] confirmed S2"), "打滑")
+        self.assertEqual(sim_gui.classify_log_line("[explore_node] frontier 5"), "探索")
+        self.assertEqual(sim_gui.classify_log_line("[slam_toolbox] registering scan"), "导航")
+
+    def test_no_bash_lc_or_hardcoded_17_hour(self):
+        for fname in ("sim_gui.py", "simcore.py"):
+            with open(os.path.join(SANDBOX_DIR, fname), encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertNotIn("bash -lc", src)
+            self.assertNotIn('"-lc"', src)
+            self.assertNotIn("17:%s", src)
+        with open(os.path.join(SANDBOX_DIR, "sim_gui.py"), encoding="utf-8") as fh:
+            gui_src = fh.read()
+        self.assertIn("_ui_queue", gui_src)
+        self.assertIn("_drain_ui_queue", gui_src)
+        self.assertIn("auto_rviz", gui_src)
+        self.assertIn("_rviz_proc", gui_src)
+        self.assertIn("_watch_rviz_stderr", gui_src)
+
+    def test_all_sandbox_py_files_compile(self):
+        files = sorted(glob.glob(os.path.join(SANDBOX_DIR, "*.py")))
+        self.assertGreaterEqual(len(files), 6)
+        for path in files:
+            with open(path, encoding="utf-8") as fh:
+                compile(fh.read(), path, "exec")
+
+
+class SandboxRvizTest(unittest.TestCase):
+    def test_sandbox_rviz_yaml_qos_camera_and_displays(self):
+        import yaml
+        rviz_path = os.path.join(SANDBOX_DIR, "sandbox.rviz")
+        with open(rviz_path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh)
+        vm = cfg["Visualization Manager"]
+        self.assertEqual(vm["Global Options"]["Fixed Frame"], "map")
+        view = vm["Views"]["Current"]
+        self.assertEqual(view["X"], 5.0)
+        self.assertEqual(view["Y"], 5.0)
+
+        displays = {d["Name"]: d for d in vm["Displays"]}
+        self.assertEqual(displays["Map"]["Topic"]["Value"], "/map")
+        self.assertEqual(displays["Map"]["Topic"]["Durability Policy"], "Volatile")
+        expected_topics = {
+            "Local Costmap": "/local_costmap/costmap",
+            "LaserScan": "/scan",
+            "Robot Heading": "/sim/ground_truth",
+            "Planned Path": "/plan",
+            "Truth Trajectory": "/sim/truth_path",
+            "Wheel Odom Trajectory": "/sim/odom_path",
+            "Explore Frontiers": "/explore/frontiers",
+            "Explore Blacklist": "/explore/blacklist",
+            "Sim Status & Slip": "/sim/markers",
+        }
+        for name, topic in expected_topics.items():
+            self.assertIn(name, displays)
+            self.assertEqual(displays[name]["Topic"]["Value"], topic)
+            self.assertTrue(displays[name]["Enabled"])
+        self.assertEqual(displays["RobotModel"]["Description Topic"]["Value"], "/robot_description")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -106,6 +106,8 @@ class ExplorerNode(Node):
         self.declare_parameter('blocked_file', blocked_mod.DEFAULT_PATH)
         self.declare_parameter('scan_gate_enabled', False)
         self.declare_parameter('scan_gate_topic', '/explore/scan_gate')
+        # 沙盒直读 map_yaml 时可选把擦图后的实时地图发回 RViz（默认空=不发，不影响真机）
+        self.declare_parameter('publish_map_topic', '')
 
         # ---- 状态 ----
         self._grid = None
@@ -200,6 +202,12 @@ class ExplorerNode(Node):
             MarkerArray, str(self.get_parameter('blacklist_topic').value), 1)
         self._status = self.create_publisher(
             String, str(self.get_parameter('status_topic').value), 1)
+        pub_map_topic = str(self.get_parameter('publish_map_topic').value or '').strip()
+        self._carved_map_pub = (
+            self.create_publisher(OccupancyGrid, pub_map_topic, latched)
+            if pub_map_topic else None
+        )
+        self._last_map_pub = 0.0
 
         self._nav = None
         self._nav_ready = False
@@ -218,6 +226,7 @@ class ExplorerNode(Node):
             try:
                 self._grid = pgm.load_map(mapped)
                 self._static_map = True
+                self._publish_carved_map()
                 self.get_logger().info(
                     '已直读地图 %s：%dx%d（未知按 pgm 还原，不受 free_thresh 影响）'
                     '；不再订阅 %s'
@@ -289,6 +298,25 @@ class ExplorerNode(Node):
         self._carve_totals = getattr(self, '_carve_totals', (0, 0))
         self._carve_totals = (self._carve_totals[0] + used,
                               self._carve_totals[1] + hit)
+        if ((used > 0 or hit > 0)
+                and time.monotonic() - getattr(self, '_last_map_pub', 0.0) >= 0.5):
+            self._publish_carved_map()
+
+    def _publish_carved_map(self):
+        if getattr(self, '_carved_map_pub', None) is None or self._grid is None:
+            return
+        msg = OccupancyGrid()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+        msg.info.resolution = float(self._grid.resolution)
+        msg.info.width = int(self._grid.width)
+        msg.info.height = int(self._grid.height)
+        msg.info.origin.position.x = float(self._grid.origin_x)
+        msg.info.origin.position.y = float(self._grid.origin_y)
+        msg.info.origin.orientation.w = 1.0
+        msg.data = [int(v) for v in self._grid.data]
+        self._carved_map_pub.publish(msg)
+        self._last_map_pub = time.monotonic()
 
     def _pose(self):
         """map 系下的 (x, y, yaw)；拿不到返回 None。"""
@@ -424,6 +452,10 @@ class ExplorerNode(Node):
 
         self._publish_markers(grid, pose)
         self._publish_status(now)
+        if (getattr(self, '_carved_map_pub', None) is not None
+                and grid is not None
+                and time.monotonic() - getattr(self, '_last_map_pub', 0.0) >= 2.0):
+            self._publish_carved_map()
 
     # ------------------------------------------------------------------
     # 收工存图（B2/B3/B4）

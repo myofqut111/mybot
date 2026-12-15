@@ -13,13 +13,21 @@
     python3 simcore.py init [--src PATH] [--fresh]
     python3 simcore.py run SCENARIO
     python3 simcore.py stop
+    python3 simcore.py rviz
+    python3 simcore.py cleanup
+    python3 simcore.py build [PKG ...]
+    python3 simcore.py sync-src [--src PATH]
+    python3 simcore.py refresh-templates
     python3 simcore.py reset
     python3 simcore.py list
     python3 simcore.py status
 """
 import argparse
+import ast
 import json
+import math
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -28,7 +36,13 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-ROOT = os.environ.get("MYBOT_SIM_HOME") or os.path.join(HOME, "mybot_sim")
+_DEFAULT_ROOT = (
+    os.environ.get("MYBOT_SIM_ROOT")
+    or os.environ.get("MYBOT_SIM_HOME")
+    or os.path.join(HOME, "mybot_sim")
+)
+ROOT = _DEFAULT_ROOT
+SANDBOX_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DEFAULT = os.path.join(HOME, "fishbot_full_ws", "src")
 WS = os.path.join(ROOT, "ws")
 STATE = os.path.join(ROOT, "sim.json")
@@ -36,27 +50,55 @@ STATE = os.path.join(ROOT, "sim.json")
 DIRS = ("scenarios", "faults", "config", "data", "logs")
 SKIP_DIRS = {"__pycache__", "build", "install", "log", ".git"}
 
+_WORKSPACE_SOURCE_SNIPPET = """if [ -f "/opt/ros/${ROS_DISTRO:-humble}/setup.bash" ]; then
+  source "/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
+elif [ -f "/opt/ros/humble/setup.bash" ]; then
+  source "/opt/ros/humble/setup.bash"
+fi
+if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
+  source "$HOME/fishbot_full_ws/install/setup.bash"
+fi
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi"""
+
+
+def _ws_dir():
+    if ROOT != _DEFAULT_ROOT and WS == os.path.join(_DEFAULT_ROOT, "ws"):
+        return os.path.join(ROOT, "ws")
+    return WS
+
+
+def _state_path():
+    if ROOT != _DEFAULT_ROOT and STATE == os.path.join(_DEFAULT_ROOT, "sim.json"):
+        return os.path.join(ROOT, "sim.json")
+    return STATE
+
 
 # --------------------------------------------------------------- 基础工具
 def ensure_dirs():
     for name in DIRS:
         os.makedirs(os.path.join(ROOT, name), exist_ok=True)
-    os.makedirs(os.path.join(WS, "src"), exist_ok=True)
+    os.makedirs(os.path.join(_ws_dir(), "src"), exist_ok=True)
 
 
 def load_state():
     try:
-        with open(STATE, encoding="utf-8") as fh:
+        with open(_state_path(), encoding="utf-8") as fh:
             return json.load(fh)
     except Exception:
         return {}
 
 
 def save_state(state):
-    tmp = STATE + ".tmp"
+    path = _state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
 
 
 def port_free(port):
@@ -85,11 +127,27 @@ def child_env(domain, port, extra=None):
     env["ROS_DOMAIN_ID"] = str(domain)
     env["MYBOT_SIM"] = "1"
     env["MYBOT_SIM_ROOT"] = ROOT
+    env["MYBOT_SIM_HOME"] = ROOT
+    env["MYBOT_SANDBOX_DIR"] = SANDBOX_DIR
     env["MYBOT_HTTP_PORT"] = str(port)
     env.pop("ROS_LOCALHOST_ONLY", None)
     if extra:
         env.update({k: str(v) for k, v in extra.items()})
     return env
+
+
+def ros_env_prefix(domain):
+    """构造非 login shell 下的 ROS 环境初始化片段，保证 ROS_DOMAIN_ID 不被 ~/.bashrc 覆盖。"""
+    lines = _WORKSPACE_SOURCE_SNIPPET.splitlines()
+    lines.append("export ROS_DOMAIN_ID=%s" % shlex.quote(str(domain)))
+    return "\n".join(lines)
+
+
+def build_rviz_command(domain):
+    """构造在沙盒 domain 下启动 RViz（带 sandbox.rviz 配置）的命令。"""
+    cfg = os.path.join(SANDBOX_DIR, "sandbox.rviz")
+    rviz_cmd = "exec rviz2" + (" -d " + shlex.quote(cfg) if os.path.exists(cfg) else "")
+    return ["bash", "-c", ros_env_prefix(domain) + "\n" + rviz_cmd]
 
 
 # --------------------------------------------------------------- 目录扫描
@@ -106,6 +164,33 @@ def list_scenarios():
     return out
 
 
+def _extract_fault_meta(source, path):
+    """用 AST + literal_eval 提取模块级 LABEL / TOPIC / ARGS，不执行脚本代码。"""
+    tree = ast.parse(source, filename=path)
+    meta = {}
+    has_inject = False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "inject":
+            has_inject = True
+            continue
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+            value_node = node.value
+        else:
+            continue
+        if value_node is None:
+            continue
+        for name in targets:
+            if name in ("LABEL", "TOPIC", "ARGS"):
+                meta[name] = ast.literal_eval(value_node)
+    if not has_inject:
+        raise AttributeError("缺少 inject(msg, args, ctx)")
+    return meta
+
+
 def list_faults():
     out = []
     base = os.path.join(ROOT, "faults")
@@ -118,13 +203,15 @@ def list_faults():
         info = {"name": name[:-3], "path": path, "label": name[:-3],
                 "topic": "", "args": {}, "error": ""}
         try:
-            source = open(path, encoding="utf-8").read()
-            ns = {}
-            # 只取模块级的几个常量，不执行 inject()
-            exec(compile(source, path, "exec"), {"__name__": "fault_meta"}, ns)
-            info["label"] = ns.get("LABEL", info["label"])
-            info["topic"] = ns.get("TOPIC", "")
-            info["args"] = {k: v for k, v in (ns.get("ARGS") or {}).items()}
+            with open(path, encoding="utf-8") as fh:
+                source = fh.read()
+            meta = _extract_fault_meta(source, path)
+            info["label"] = str(meta.get("LABEL", info["label"]))
+            info["topic"] = str(meta.get("TOPIC", "") or "")
+            raw_args = meta.get("ARGS") or {}
+            if not isinstance(raw_args, dict):
+                raise TypeError("ARGS 必须是字典")
+            info["args"] = dict(raw_args)
         except Exception as error:               # noqa: BLE001
             info["error"] = "%s: %s" % (type(error).__name__, error)
         out.append(info)
@@ -175,7 +262,7 @@ def _walk(filename, node, prefix):
 
 
 def set_param(filename, path, value):
-    """按路径回写一个标量；保留其余内容与注释顺序尽量不变。"""
+    """按路径回写一个标量；原子写入前做 yaml.safe_load 校验。"""
     import yaml
     full = os.path.join(ROOT, "config", filename)
     with open(full, encoding="utf-8") as fh:
@@ -186,31 +273,61 @@ def set_param(filename, path, value):
         node = node[key]
     old = node[keys[-1]]
     if isinstance(old, bool):
-        new = str(value).lower() in ("1", "true", "yes", "on")
+        if isinstance(value, bool):
+            new = value
+        else:
+            text = str(value).strip().lower()
+            if text in ("1", "true", "yes", "on"):
+                new = True
+            elif text in ("0", "false", "no", "off"):
+                new = False
+            else:
+                raise ValueError("布尔值无效：%r" % (value,))
     elif isinstance(old, int) and not isinstance(old, bool):
-        new = int(float(value))
+        text = str(value).strip()
+        try:
+            new = int(text)
+        except ValueError:
+            fval = float(text)
+            if not fval.is_integer():
+                raise ValueError("需要整数，收到：%r" % (value,))
+            new = int(fval)
     elif isinstance(old, float):
-        new = float(value)
+        new = float(str(value).strip())
+        if not math.isfinite(new):
+            raise ValueError("浮点数不能为 nan/inf：%r" % (value,))
     else:
         new = value
     node[keys[-1]] = new
     tmp = full + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        yaml.safe_dump(data, fh, allow_unicode=True, sort_keys=False)
-    os.replace(tmp, full)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(data, fh, allow_unicode=True, sort_keys=False)
+        with open(tmp, encoding="utf-8") as fh:
+            parsed = yaml.safe_load(fh)
+        if not isinstance(parsed, dict):
+            raise ValueError("回写校验失败：根节点不是映射")
+        os.replace(tmp, full)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
     return old, new
 
 
 # --------------------------------------------------------------- 源码复制
 def copy_src(src):
-    target = os.path.join(WS, "src")
+    target = os.path.join(_ws_dir(), "src")
     if not os.path.isdir(src):
         raise SystemExit("源码目录不存在：%s" % src)
     if os.path.isdir(target) and os.listdir(target):
         backup = os.path.join(ROOT, "backup",
                               time.strftime("%Y%m%d_%H%M%S") + ".tar.gz")
         os.makedirs(os.path.dirname(backup), exist_ok=True)
-        subprocess.run(["tar", "-czf", backup, "-C", WS, "src"], check=False)
+        subprocess.run(["tar", "-czf", backup, "-C", _ws_dir(), "src"], check=False)
         print("已备份原 ws/src -> %s" % backup)
         shutil.rmtree(target)
     os.makedirs(target, exist_ok=True)
@@ -226,6 +343,7 @@ def copy_src(src):
             shutil.copy2(source, dest)
     count = sum(len(files) for _, _, files in os.walk(target))
     print("源码已复制 -> %s（%d 个文件）" % (target, count))
+    return count
 
 
 TEMPLATES = {
@@ -233,48 +351,71 @@ TEMPLATES = {
 # 场景：mock 探索（正常）
 set +u
 source /opt/ros/humble/setup.bash
-# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
-# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
 if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
   source "$HOME/fishbot_full_ws/install/setup.bash"
-else
-  SIM_WS="$MYBOT_SIM_ROOT/ws"
-  if [ -f "$SIM_WS/install/setup.bash" ]; then
-    source "$SIM_WS/install/setup.bash"
-  fi
 fi
-BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
-MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi
+BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
+MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
+rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
+PARAM_ARGS=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
+MOCK_REMAPS=(-r /scan:=/scan_raw)
+if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
+  PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
+fi
+if [ -f "$MAP" ]; then
+  PARAM_ARGS+=(-p map_yaml:="$MAP" -p publish_map_topic:=/map)
+  MOCK_REMAPS+=(-r /map:=/mock/map)
+else
+  echo "[sandbox] 未找到静态图 $MAP，将使用 /map 话题" >&2
+fi
+ros2 run fishbot_console mock_robot --ros-args "${MOCK_REMAPS[@]}" &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
-  -p drive:=true -p autostart:=true -p map_yaml:="$MAP" \\
+  "${PARAM_ARGS[@]}" \\
+  -p drive:=true -p autostart:=true \\
   -p max_duration_s:=120.0 -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
     "scenarios/sim_explore_slip.sh": """#!/usr/bin/env bash
-# 场景：探索 + 打滑底盘（轮子转但车不动）
+# 场景：探索 + 打滑底盘（10~35 s 轮子多走 80%，验证探索打滑恢复）
 set +u
 source /opt/ros/humble/setup.bash
-# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
-# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
 if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
   source "$HOME/fishbot_full_ws/install/setup.bash"
-else
-  SIM_WS="$MYBOT_SIM_ROOT/ws"
-  if [ -f "$SIM_WS/install/setup.bash" ]; then
-    source "$SIM_WS/install/setup.bash"
-  fi
 fi
-BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
-MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi
+BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
+MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
+rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
+PARAM_ARGS=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
+MOCK_REMAPS=(-r /scan:=/scan_raw)
+if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
+  PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
+fi
+if [ -f "$MAP" ]; then
+  PARAM_ARGS+=(-p map_yaml:="$MAP" -p publish_map_topic:=/map)
+  MOCK_REMAPS+=(-r /map:=/mock/map)
+else
+  echo "[sandbox] 未找到静态图 $MAP，将使用 /map 话题" >&2
+fi
+ros2 run fishbot_console mock_robot --ros-args "${MOCK_REMAPS[@]}" \\
+  -p slip_ratio:=0.8 -p slip_after_s:=10.0 -p slip_until_s:=35.0 &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
-  -p drive:=true -p autostart:=true -p map_yaml:="$MAP" \\
+  "${PARAM_ARGS[@]}" \\
+  -p drive:=true -p autostart:=true -p slip_enabled:=true \\
   -p max_duration_s:=90.0 -p slip_scan_change_ratio:=0.15 \\
   -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
@@ -282,65 +423,74 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
 # 场景：自主建图（slam + 探索 + 打滑保护，控制台/RViz 不开）
 set +u
 source /opt/ros/humble/setup.bash
-# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
-# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
 if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
   source "$HOME/fishbot_full_ws/install/setup.bash"
-else
-  SIM_WS="$MYBOT_SIM_ROOT/ws"
-  if [ -f "$SIM_WS/install/setup.bash" ]; then
-    source "$SIM_WS/install/setup.bash"
-  fi
 fi
-BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map &
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi
+BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
+EXTRA_ARGS=()
+if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
+  EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
+fi
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map \\
+  -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
+  -p publish_costmaps:=false -p publish_amcl:=false &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 sleep 2
 exec ros2 launch fishbot_mapping mapping.launch.py \\
   with_console:=false rviz:=false scan_match:=true with_slip:=true \\
-  explore:=true autostart:=true
+  explore:=true autostart:=true "${EXTRA_ARGS[@]}"
 """,
     "scenarios/sim_mapping_slip.sh": """#!/usr/bin/env bash
 # 场景：自主建图 + 中途打滑（15~45 s 轮子比车多走 80%，之后恢复正常）
 set +u
 source /opt/ros/humble/setup.bash
-# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
-# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
 if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
   source "$HOME/fishbot_full_ws/install/setup.bash"
-else
-  SIM_WS="$MYBOT_SIM_ROOT/ws"
-  if [ -f "$SIM_WS/install/setup.bash" ]; then
-    source "$SIM_WS/install/setup.bash"
-  fi
 fi
-BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tools/sandbox/fault_bridge.py"))')"
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi
+BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
+EXTRA_ARGS=()
+if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
+  EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
+fi
 ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map \\
+  -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
+  -p publish_costmaps:=false -p publish_amcl:=false \\
   -p slip_ratio:=0.8 -p slip_after_s:=15.0 -p slip_until_s:=45.0 &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 sleep 2
 exec ros2 launch fishbot_mapping mapping.launch.py \\
   with_console:=false rviz:=false scan_match:=true with_slip:=true \\
-  explore:=true autostart:=true
+  explore:=true autostart:=true "${EXTRA_ARGS[@]}"
 """,
     "scenarios/sim_slip.sh": """#!/usr/bin/env bash
 # 场景：只验打滑检测 + 恢复动作（8 s 后完全打滑：轮子转、车不动）
-# 链路：mock -> slip_node 判 S1/S2 -> cmd_mux 让路 -> slip_executor 发后退
+# 链路：mock -> fault_bridge -> slip_node 判 S1/S2 -> cmd_mux 让路 -> slip_executor 发后退
 # 看 logs 里应出现：suspected -> confirmed -> 执行动作 back -> 解冻扣除 / 自检三数
 set +u
 source /opt/ros/humble/setup.bash
-# 优先用 ~/fishbot_full_ws（sync_vm 更新的是那边）；只有它不存在时才退回沙盒 ws，
-# 否则会跑到沙盒里没重建的旧 mock（旧 mock 没有 IMU/真值）。
 if [ -f "$HOME/fishbot_full_ws/install/setup.bash" ]; then
   source "$HOME/fishbot_full_ws/install/setup.bash"
-else
-  SIM_WS="$MYBOT_SIM_ROOT/ws"
-  if [ -f "$SIM_WS/install/setup.bash" ]; then
-    source "$SIM_WS/install/setup.bash"
-  fi
 fi
-ros2 run fishbot_console mock_robot --ros-args \\
+if [ -f "$MYBOT_SIM_ROOT/ws/install/local_setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/local_setup.bash"
+elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
+  source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
+fi
+BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw \\
   -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
+python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
+ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 # 仲裁：导航指令走 /cmd_vel_nav，恢复动作走 /cmd_vel_slip，两路仲裁到 /cmd_vel
 ros2 run fishbot_slip cmd_mux &
@@ -372,19 +522,39 @@ def inject(msg, args, ctx):
         msg.twist.twist.linear.x = value
     return msg
 ''',
-    "faults/drop.py": '''"""丢帧：按概率丢掉消息 / 或整段切断"""
+    "faults/drop.py": '''"""丢帧：按概率丢掉消息，或整段切断 cut_s 秒"""
+import time
+
 LABEL = "丢帧"
 TOPIC = "/scan_raw"
-ARGS = {"rate": 0.1}
+ARGS = {"rate": 0.1, "cut_s": 0.0}
+
+_cut_until = 0.0
+_cooldown_until = 0.0
 
 
 def inject(msg, args, ctx):
-    if ctx.random() < float(args.get("rate", 0.0)):
+    global _cut_until, _cooldown_until
+    rate = float(args.get("rate", 0.0))
+    cut_s = float(args.get("cut_s", 0.0))
+    now = time.monotonic()
+    if cut_s > 0.0:
+        if now < _cut_until:
+            return None
+        if now >= _cooldown_until:
+            # rate <= 0 表示周期性切断；rate > 0 表示按概率触发一段持续切断
+            if rate <= 0.0 or ctx.random() < rate:
+                _cut_until = now + cut_s
+                _cooldown_until = _cut_until + max(cut_s, 1.0)
+                return None
+    if rate > 0.0 and ctx.random() < rate:
         return None
     return msg
 ''',
     "faults/noise.py": '''"""加噪：给 ranges / 位置类字段加高斯噪声"""
+import math
 import random
+
 LABEL = "加噪"
 TOPIC = "/scan_raw"
 ARGS = {"sigma": 0.02}
@@ -392,9 +562,24 @@ ARGS = {"sigma": 0.02}
 
 def inject(msg, args, ctx):
     sigma = float(args.get("sigma", 0.0))
+    if sigma <= 0.0:
+        return msg
     if hasattr(msg, "ranges"):
-        msg.ranges = [r + random.gauss(0.0, sigma) for r in msg.ranges]
-    elif hasattr(msg, "pose") and hasattr(msg.pose, "pose"):
+        rmin = float(getattr(msg, "range_min", 0.0))
+        rmax = float(getattr(msg, "range_max", 0.0))
+        noisy = []
+        for r in msg.ranges:
+            if not math.isfinite(r):
+                noisy.append(r)
+                continue
+            val = r + random.gauss(0.0, sigma)
+            if rmax > rmin:
+                val = min(rmax, max(rmin, val))
+            else:
+                val = max(0.0, val)
+            noisy.append(val)
+        msg.ranges = noisy
+    elif hasattr(msg, "pose") and hasattr(msg, "pose") and hasattr(msg.pose, "pose"):
         pos = msg.pose.pose.position
         pos.x += random.gauss(0.0, sigma)
         pos.y += random.gauss(0.0, sigma)
@@ -428,11 +613,22 @@ def seed_configs(ws_install=None):
         dst = os.path.join(ROOT, "config", target)
         if os.path.exists(dst) or not os.path.exists(src):
             continue
-        shutil.copy2(src, dst)
+        if target == "explore.yaml":
+            with open(src, encoding="utf-8") as fh:
+                text = fh.read()
+            blocked_dst = os.path.join(ROOT, "data", "blocked.json").replace("\\", "/")
+            for legacy in ("~/.ros/mybot_blocked.json", "~/.ros/fishbot_blocked.json"):
+                text = text.replace(legacy, blocked_dst)
+            with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        else:
+            shutil.copy2(src, dst)
         copied.append(target)
     return copied
 
+
 def write_templates(force=False):
+    written = []
     for rel, text in TEMPLATES.items():
         path = os.path.join(ROOT, rel)
         if os.path.exists(path) and not force:
@@ -442,6 +638,8 @@ def write_templates(force=False):
             fh.write(text)
         if rel.endswith(".sh"):
             os.chmod(path, 0o755)
+        written.append(rel)
+    return written
 
 
 # --------------------------------------------------------------- 运行控制
@@ -467,12 +665,116 @@ def alive(pid):
         return False
 
 
+def _ancestor_pids():
+    """收集当前进程及其祖先 PID，清理时绝不误杀自己或父终端/GUI。"""
+    ancestors = {os.getpid()}
+    if not os.path.isdir("/proc"):
+        return ancestors
+    cur = os.getpid()
+    for _ in range(32):
+        stat_path = "/proc/%d/stat" % cur
+        try:
+            with open(stat_path, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            rparen = raw.rfind(")")
+            if rparen < 0:
+                break
+            fields = raw[rparen + 2:].split()
+            ppid = int(fields[1])
+            if ppid <= 1 or ppid in ancestors:
+                break
+            ancestors.add(ppid)
+            cur = ppid
+        except Exception:
+            break
+    return ancestors
+
+
+def find_domain_pids(domain):
+    """只扫描带 MYBOT_SIM=1 且 ROS_DOMAIN_ID=<domain> 的沙盒进程，绝不碰真机 domain 0。"""
+    if not os.path.isdir("/proc"):
+        return []
+    target_domain = str(domain)
+    skip = _ancestor_pids()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in skip:
+            continue
+        env_path = "/proc/%d/environ" % pid
+        try:
+            with open(env_path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        items = raw.split(b"\x00")
+        env_map = {}
+        for item in items:
+            if b"=" not in item:
+                continue
+            k, v = item.split(b"=", 1)
+            if k in (b"ROS_DOMAIN_ID", b"MYBOT_SIM", b"MYBOT_SIM_ROOT"):
+                env_map[k.decode("ascii", "ignore")] = v.decode("utf-8", "ignore")
+        if env_map.get("MYBOT_SIM") == "1" and env_map.get("ROS_DOMAIN_ID") == target_domain:
+            found.append(pid)
+    return sorted(found)
+
+
+def stop_processes_in_domain(domain):
+    """按 SIGTERM -> SIGKILL 清理本沙盒 domain 的孤儿进程。"""
+    pids = find_domain_pids(domain)
+    if not pids:
+        return [], []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 0.8
+    while time.time() < deadline and find_domain_pids(domain):
+        time.sleep(0.1)
+    survivors = find_domain_pids(domain)
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if survivors:
+        time.sleep(0.2)
+    return pids, find_domain_pids(domain)
+
+
+def cleanup_domain(domain):
+    """清理指定沙盒 domain 的残留进程与 ros2 daemon。"""
+    stopped, left = stop_processes_in_domain(domain)
+    env = child_env(domain, load_state().get("http_port", 8180))
+    cmd = "source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=%s && ros2 daemon stop" % shlex.quote(str(domain))
+    try:
+        subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, timeout=15)
+    except Exception:                           # noqa: BLE001
+        pass
+    return stopped, left
+
+
+def build_scenario_command(script, domain=42):
+    """根据场景脚本扩展名返回执行命令；支持 .sh、.launch.py 和普通 .py。"""
+    if script.endswith(".sh"):
+        return ["bash", script]
+    if script.endswith(".launch.py"):
+        inner = ros_env_prefix(domain) + '\nexec ros2 launch "$1"'
+        return ["bash", "-c", inner, "_", script]
+    return [sys.executable, script]
+
+
 def do_init(args):
     state = load_state()
     ensure_dirs()
     alloc(state)
     save_state(state)
-    if args.fresh or not os.listdir(os.path.join(WS, "src")):
+    ws_src = os.path.join(_ws_dir(), "src")
+    if args.fresh or not os.listdir(ws_src):
         copy_src(args.src or SRC_DEFAULT)
     write_templates(force=args.fresh)
     seeded = seed_configs()
@@ -492,8 +794,11 @@ def do_run(args):
     state = load_state()
     alloc(state)
     save_state(state)
+    scenarios_dir = os.path.realpath(os.path.join(ROOT, "scenarios"))
+    if os.path.basename(args.scenario) != args.scenario:
+        raise SystemExit("非法的场景名：%s" % args.scenario)
     script = os.path.join(ROOT, "scenarios", args.scenario)
-    if not os.path.exists(script):
+    if not os.path.exists(script) or os.path.dirname(os.path.realpath(script)) != scenarios_dir:
         raise SystemExit("没有这个场景：%s" % args.scenario)
     if alive(read_pid()):
         raise SystemExit("已经有一个场景在跑（pid=%s），先 stop" % read_pid())
@@ -504,13 +809,13 @@ def do_run(args):
     log_path = os.path.join(log_dir, "console.log")
     _snapshot(state, log_dir, args.scenario)
 
-    command = ["bash", script] if script.endswith(".sh") else [script]
+    command = build_scenario_command(script, domain=state["domain"])
     env = child_env(state["domain"], state["http_port"])
-    log = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        command, cwd=WS, env=env, stdout=log, stderr=subprocess.STDOUT,
-        start_new_session=True)          # 独立进程组，方便整组收掉
-    with open(pid_file(), "w") as fh:
+    with open(log_path, "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            command, cwd=_ws_dir(), env=env, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True)      # 独立进程组，方便整组收掉
+    with open(pid_file(), "w", encoding="utf-8") as fh:
         fh.write(str(proc.pid))
     save_state(dict(state, last_scenario=args.scenario, last_run=stamp))
     print("已启动 pid=%s 场景=%s" % (proc.pid, args.scenario))
@@ -519,19 +824,33 @@ def do_run(args):
 
 
 def _snapshot(state, log_dir, scenario):
-    """快照：生效参数（合并后）+ 启用的故障 + 场景名。"""
+    """快照：生效参数（合并后）+ 启用的故障 + 场景元信息。"""
     try:
         import yaml
         merged = {}
-        for name in sorted(os.listdir(os.path.join(ROOT, "config"))):
-            if name.endswith((".yaml", ".yml")):
-                with open(os.path.join(ROOT, "config", name), encoding="utf-8") as fh:
-                    merged[name] = yaml.safe_load(fh) or {}
+        cfg_dir = os.path.join(ROOT, "config")
+        if os.path.isdir(cfg_dir):
+            for name in sorted(os.listdir(cfg_dir)):
+                if name.endswith((".yaml", ".yml")):
+                    with open(os.path.join(cfg_dir, name), encoding="utf-8") as fh:
+                        merged[name] = yaml.safe_load(fh) or {}
         with open(os.path.join(log_dir, "effective_params.yaml"), "w",
                   encoding="utf-8") as fh:
             yaml.safe_dump(merged, fh, allow_unicode=True, sort_keys=True)
     except Exception as error:               # noqa: BLE001
         print("快照参数失败（忽略）：%s" % error)
+
+    faults_data = {}
+    faults_path = os.path.join(ROOT, "faults.json")
+    if os.path.exists(faults_path):
+        try:
+            with open(faults_path, encoding="utf-8") as fh:
+                faults_data = json.load(fh) or {}
+        except Exception:                       # noqa: BLE001
+            faults_data = {}
+    with open(os.path.join(log_dir, "faults.json"), "w", encoding="utf-8") as fh:
+        json.dump(faults_data, fh, ensure_ascii=False, indent=2)
+
     with open(os.path.join(log_dir, "run.json"), "w", encoding="utf-8") as fh:
         json.dump({"scenario": scenario, "domain": state.get("domain"),
                    "http_port": state.get("http_port"),
@@ -542,12 +861,16 @@ def _snapshot(state, log_dir, scenario):
 def do_stop(args):
     pid = read_pid()
     state = load_state()
+    domain = state.get("domain", 42)
     if not alive(pid):
         print("没有在跑的场景")
         if os.path.exists(pid_file()):
             os.remove(pid_file())
+        stopped, left = cleanup_domain(domain)
+        if stopped:
+            print("已顺带清理本沙盒残留进程：%d 个，剩余：%d" % (len(stopped), len(left)))
         return
-    print("停止 pid=%s：SIGINT -> 等 2.5s -> SIGKILL" % pid)
+    print("停止 pid=%s：SIGINT -> 等 2.5s -> SIGTERM -> SIGKILL" % pid)
     try:
         os.killpg(pid, signal.SIGINT)
     except OSError as error:
@@ -557,63 +880,128 @@ def do_stop(args):
         time.sleep(0.1)
     if alive(pid):
         try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        term_deadline = time.time() + 0.5
+        while time.time() < term_deadline and alive(pid):
+            time.sleep(0.1)
+    if alive(pid):
+        try:
             os.killpg(pid, signal.SIGKILL)
             print("已升级为 SIGKILL")
         except OSError as error:
             print("发 SIGKILL 失败：%s" % error)
-    time.sleep(0.5)
+    time.sleep(0.3)
     try:
         os.remove(pid_file())
     except OSError:
         pass
-    # 只停本沙盒 domain 的 daemon；没 source 过 ROS 时 ros2 不在 PATH，走 login shell
-    env = child_env(state.get("domain", 42), state.get("http_port", 8180))
-    try:
-        subprocess.run(["ros2", "daemon", "stop"], env=env,
-                       capture_output=True, timeout=10)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        try:
-            subprocess.run(
-                ["bash", "-lc",
-                 "source /opt/ros/humble/setup.bash && ros2 daemon stop"],
-                env=env, capture_output=True, timeout=15)
-        except Exception:                     # noqa: BLE001
-            pass
-    # 括号技巧：避免 pgrep 匹配到执行它自己的那条命令行
-    left = subprocess.run(
-        ["bash", "-lc", "pgrep -fc '[f]ishbot_explore|[m]ock_robot' || true"],
-        capture_output=True, text=True).stdout.strip()
-    print("已停止。残留相关进程：%s" % (left or "0"))
+    stopped, left = cleanup_domain(domain)
+    if stopped:
+        print("已清理本沙盒残留进程：%s" % stopped)
+    print("已停止。本沙盒残留相关进程：%d" % len(left))
+
+
+def do_cleanup(args):
+    state = load_state()
+    domain = state.get("domain", 42)
+    stopped, left = cleanup_domain(domain)
+    print("清理 domain=%s：已停 %d 个，剩余 %d 个" % (domain, len(stopped), len(left)))
+
+
+def do_rviz(args):
+    ensure_dirs()
+    state = load_state()
+    alloc(state)
+    save_state(state)
+    domain = state.get("domain", 42)
+    env = child_env(domain, state.get("http_port", 8180))
+    cmd = build_rviz_command(domain)
+    print("启动 RViz（ROS_DOMAIN_ID=%s）…" % domain)
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+    print("已拉起 pid=%s" % proc.pid)
+
+
+def build_command_string(ws_dir, domain, packages=None):
+    """构造 colcon build shell 命令（严禁 --symlink-install）。"""
+    parts = [
+        "source /opt/ros/humble/setup.bash",
+        "export ROS_DOMAIN_ID=%s" % shlex.quote(str(domain)),
+        "cd %s" % shlex.quote(ws_dir),
+    ]
+    if os.path.exists(os.path.expanduser("~/fishbot_full_ws/install/setup.bash")):
+        parts.insert(1, 'source "$HOME/fishbot_full_ws/install/setup.bash"')
+    cmd = "colcon build"
+    if packages:
+        cmd += " --packages-select " + " ".join(shlex.quote(p) for p in packages)
+    parts.append(cmd)
+    return " && ".join(parts)
+
+
+def build_workspace(packages=None, on_line=None):
+    """在沙盒里编译（不使用 --symlink-install），返回 (returncode, lines)。"""
+    state = load_state()
+    domain = state.get("domain", 42)
+    port = state.get("http_port", 8180)
+    env = child_env(domain, port)
+    ws_dir = _ws_dir()
+    src_dir = os.path.join(ws_dir, "src")
+    if not os.path.isdir(src_dir) or not os.listdir(src_dir):
+        msg = "沙盒源码目录为空：%s（先运行 sync-src 或 init）" % src_dir
+        if on_line:
+            on_line(msg)
+        return 1, [msg]
+    inner = build_command_string(ws_dir, domain, packages=packages)
+    proc = subprocess.Popen(
+        ["bash", "-c", inner],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    lines = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        text = line.rstrip("\r\n")
+        lines.append(text)
+        if on_line:
+            on_line(text)
+    rc = proc.wait()
+    return rc, lines
 
 
 def do_build(args):
     """在沙盒里编译（改过 ws/src 之后用）。"""
-    state = load_state()
-    env = child_env(state.get("domain", 42), state.get("http_port", 8180))
     packages = args.packages or []
-    command = ["bash", "-lc"]
-    inner = ("source /opt/ros/humble/setup.bash && "
-             "cd %s/ws && colcon build --symlink-install" % ROOT)
-    if packages:
-        inner += " --packages-select " + " ".join(packages)
-    command.append(inner)
     print("编译中：%s" % ("全部包" if not packages else " ".join(packages)))
-    result = subprocess.run(command, env=env, capture_output=True, text=True)
-    tail = (result.stdout or "").strip().splitlines()[-12:]
-    for line in tail:
+    rc, lines = build_workspace(packages=packages)
+    for line in lines[-16:]:
         print("  " + line)
-    if result.returncode != 0:
-        print("编译失败（退出码 %d）" % result.returncode)
-        for line in (result.stderr or "").strip().splitlines()[-8:]:
-            print("  " + line)
-        raise SystemExit(result.returncode)
+    if rc != 0:
+        print("编译失败（退出码 %d）" % rc)
+        raise SystemExit(rc)
     print("编译完成")
+
+
+def do_sync_src(args):
+    ensure_dirs()
+    count = copy_src(args.src or SRC_DEFAULT)
+    print("同步完成（%d 个文件），如需生效请运行 build" % count)
+
+
+def do_refresh_templates(args):
+    ensure_dirs()
+    written = write_templates(force=True)
+    print("已更新 %d 个内置模板：%s" % (len(written), ", ".join(written)))
 
 
 def do_reset(args):
     do_stop(args)
+    ws_dir = _ws_dir()
     for name in ("build", "install", "log"):
-        shutil.rmtree(os.path.join(WS, name), ignore_errors=True)
+        shutil.rmtree(os.path.join(ws_dir, name), ignore_errors=True)
     shutil.rmtree(os.path.join(ROOT, "data"), ignore_errors=True)
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
     print("已清空编译产物与数据（源码与场景保留）")
@@ -664,9 +1052,22 @@ def main(argv=None):
     p_stop = sub.add_parser("stop", help="停止")
     p_stop.set_defaults(func=do_stop)
 
+    p_cleanup = sub.add_parser("cleanup", help="清理本沙盒 domain 的残留进程与 daemon")
+    p_cleanup.set_defaults(func=do_cleanup)
+
+    p_rviz = sub.add_parser("rviz", help="在沙盒 domain 下启动 RViz")
+    p_rviz.set_defaults(func=do_rviz)
+
     p_build = sub.add_parser("build", help="编译沙盒工作区")
     p_build.add_argument("packages", nargs="*", help="只编这些包")
     p_build.set_defaults(func=do_build)
+
+    p_sync = sub.add_parser("sync-src", help="从仓库工作区同步源码到沙盒 ws/src（自动备份）")
+    p_sync.add_argument("--src", default=None, help="源码目录，默认 ~/fishbot_full_ws/src")
+    p_sync.set_defaults(func=do_sync_src)
+
+    p_refresh = sub.add_parser("refresh-templates", help="覆盖更新内置场景与故障模板")
+    p_refresh.set_defaults(func=do_refresh_templates)
 
     p_reset = sub.add_parser("reset", help="清编译产物")
     p_reset.set_defaults(func=do_reset)

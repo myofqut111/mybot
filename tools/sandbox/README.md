@@ -8,10 +8,11 @@
 
 | 文件 | 作用 |
 |---|---|
-| `simcore.py` | 引擎：`init` / `run <场景>` / `stop` / `build` / `reset` / `params` / `list` / `status` |
-| `sim_gui.py` | tkinter 图形界面（启动、参数、日志） |
-| `fault_bridge.py` | 故障注入桥：把 mock 的 `/scan_raw` 改写成 `/scan` 再发出去 |
+| `simcore.py` | 引擎：`init` / `run` / `stop` / `rviz` / `cleanup` / `build` / `sync-src` / `refresh-templates` / `reset` / `list` / `status` |
+| `sim_gui.py` | tkinter 图形界面（启动、重建、同步源码、清理、参数、故障注入、日志过滤） |
+| `fault_bridge.py` | 故障注入桥：把 `<topic>_raw` 改写成正式话题再发出去（支持脚本热重载） |
 | `bench.py` | 跑一个场景并输出定量指标（ATE、打滑事件、地图质量等） |
+| `test_sandbox.py` | 沙盒纯逻辑与模板回归单测（无需 ROS，Windows/Linux 均可跑） |
 
 ## 常用命令（在虚拟机里，先 source）
 
@@ -22,29 +23,28 @@ export ROS_DOMAIN_ID=42 MYBOT_SIM_ROOT=/home/my/mybot_sim
 cd ~/fishbot_full_ws/tools/sandbox
 
 python3 simcore.py run sim_mapping_slip.sh   # 启动场景（后台）
-python3 simcore.py stop                      # 停止当前场景
+python3 simcore.py rviz                      # 在沙盒 domain 下打开 RViz（加载 sandbox.rviz）
+python3 simcore.py stop                      # 停止当前场景并清理本 domain 残留
+python3 simcore.py cleanup                   # 仅清理本沙盒 domain 残留进程与 daemon
+python3 simcore.py build fishbot_explore     # 编译沙盒 ws（不用 --symlink-install）
+python3 simcore.py sync-src                  # 备份并从 ~/fishbot_full_ws/src 同步源码
+python3 simcore.py refresh-templates         # 覆盖更新内置场景与故障模板
 python3 bench.py --scenario sim_mapping_slip.sh --seconds 90 --warmup 6 --csv /tmp/bench.csv
 python3 bench.py --selftest                  # 指标算法自检
-```
-
-改过 `simcore.py` 的场景模板后，要重新生成（`write_templates` 只补缺，不覆盖）：
-
-```bash
-rm -f ~/mybot_sim/scenarios/sim_mapping*.sh
-python3 -c "import simcore; simcore.write_templates()"
+python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 ```
 
 ## 场景
 
 | 场景 | 内容 |
 |---|---|
-| `sim_mapping.sh` | 自主建图（slam + 探索 + 打滑保护），控制台/RViz 关闭 |
+| `sim_mapping.sh` | 自主建图（slam + 探索 + 打滑保护），`mock_robot` 已关闭自有 TF/FakeNav/Costmap/AMCL 避免冲突 |
 | `sim_mapping_slip.sh` | 同上，15~45 s 打滑（轮子比车多走 80%），之后恢复正常 |
-| `sim_slip.sh` | 只验打滑检测与恢复（8 s 后完全打滑：轮子转、车不动） |
-| `sim_explore.sh` | 静态图 + 覆盖层探索 |
-| `sim_explore_slip.sh` | 探索 + 打滑底盘 |
+| `sim_slip.sh` | 只验打滑检测与恢复（8 s 后完全打滑，带 `fault_bridge` 与 URDF 模型） |
+| `sim_explore.sh` | 静态图 + 覆盖层探索（已读取 `~/mybot_sim/config/explore.yaml`） |
+| `sim_explore_slip.sh` | 探索 + 底盘 10~35 s 打滑（已开启 `slip_enabled:=true`） |
 
-## mock_robot 打滑参数
+## mock_robot 参数（含沙盒隔离开关）
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
@@ -53,9 +53,21 @@ python3 -c "import simcore; simcore.write_templates()"
 | `slip_until_s` | `0.0` | 多少秒后结束打滑（0 = 一直滑） |
 | `slip_zone` | `''` | 区域打滑：`x1,y1,x2,y2`，进矩形就滑，出来恢复 |
 | `slip_zone_ratio` | `0.0` | 区域内的打滑比例 |
+| `publish_map_tf` | `true` | 是否广播 `map→odom`（接 `slam_toolbox` 时置 `false`） |
+| `publish_odom_tf` | `true` | 是否广播 `odom→base_link`（接 EKF / `slip_node` 守门时置 `false`） |
+| `enable_fake_nav` | `true` | 是否启用假 `navigate_to_pose`（接真 Nav2 时置 `false`） |
+| `publish_costmaps` | `true` | 是否发假代价地图（接真 Nav2 时置 `false`） |
+| `publish_amcl` | `true` | 是否发假 `/amcl_pose`（建图/纯仿真需隔离时置 `false`） |
 
 注意：判据 `r_high = 0.60`、`r_low = 0.36`。`slip_ratio` 0.35 对应滑移率
 0.35，低于确认门槛，判据**不会**触发；沙盒场景用 0.8。
+
+## 故障模板（`faults/*.py`）
+
+- `drop.py`：支持概率丢帧 `rate` 与持续切断 `cut_s`（`rate <= 0` 时按 `cut_s` 周期切断）。
+- `noise.py`：给 `LaserScan.ranges`（跳过 `inf/nan` 并钳位到 `[range_min, range_max]`）或位姿加高斯噪声。
+- `spike.py`：按概率把单束激光或速度/位置打到离谱值 `spike`。
+- `delay.py`：延迟 `delay_s` 秒后再放行（有界队列防爆内存）。
 
 ## bench.py 输出的列
 
@@ -63,19 +75,21 @@ python3 -c "import simcore; simcore.write_templates()"
 
 - `est`：位姿来源（`/odometry/filtered` 优先，其次 `/odom_guarded`，最后 `/odom`）
 - `ate_rmse_m` / `ate_max_m`：相对 `/sim/ground_truth` 的绝对轨迹误差
-- `slip_events` / `slip_s`：`/slip/state` 里进入非 normal/非 S0 的次数与累计时长
+- `slip_events` / `slip_s`：`/slip/state` 里进入非 normal/非 S0 的次数与累计时长（含窗口末尾未恢复的尾段时长）
 - `min_clearance_m`：轨迹离已知障碍的最近距离
 - `map_known` / `map_isolated`：`/map` 的已知栅格率与孤立障碍率
 
 ## 在 RViz 里看车
 
-- **必须用沙盒的 domain（默认 42）**：点窗口右上角「RViz」，它会自动注入
-  domain 并加载本目录的 `sandbox.rviz`（已含 Map `/map`、LaserScan `/scan`、
-  TF、RobotModel `/robot_description`，Fixed Frame = `map`）。
-  不要从桌面终端直接敲 `rviz2`：桌面交互 shell 会读 `~/.bashrc` 里的
-  `ROS_DOMAIN_ID=0`，跑到 domain 0 上就只剩网格，地图显示 “No tf data”，
-  也收不到车。要手敲就先 `export ROS_DOMAIN_ID=42`（放在 source 之后）。
-- 车壳来自 URDF：`sim_explore*.sh` 场景会自动起
+- **必须用沙盒的 domain（默认 42）**：GUI 默认勾选「自动开RViz」，点「启动」后会自动拉起并加载 `sandbox.rviz`；也可随时点右上角「RViz」或在终端跑 `python3 simcore.py rviz`。
+  不要从桌面终端直接敲 `rviz2`：桌面交互 shell 会读 `~/.bashrc` 里的 `ROS_DOMAIN_ID=0`，跑到 domain 0 上就只剩网格，地图显示 “No tf data”，也收不到车。
+- `sandbox.rviz` 已预置 10m×10m 居正俯视视角（`X=5.0, Y=5.0, Scale=55`）及以下可视化图层：
+  - **Map (`/map`)**：`Volatile` 持久性，同时兼容 `slam_toolbox` 与 `explore_node`（`publish_map_topic:=/map` 实时输出擦图后的部分已知图）和 `mock_robot` 周期地图。
+  - **Local Costmap (`/local_costmap/costmap`)**：局部代价地图膨胀层。
+  - **LaserScan (`/scan`)** + **RobotModel (`/robot_description`)** + **TF** + **Robot Heading (`/sim/ground_truth`)**。
+  - **Planned Path (`/plan`)**（绿线）、**Truth Trajectory (`/sim/truth_path`)**（蓝线）、**Wheel Odom Trajectory (`/sim/odom_path`)**（橙线，打滑时与真值明显分叉）。
+  - **Explore Frontiers (`/explore/frontiers`)**、**Explore Blacklist (`/explore/blacklist`)**（沙盒探索已隔离到 `~/mybot_sim/data/blocked.json`，不读真车禁试区）、**Sim Status & Slip (`/sim/markers`)**（头顶 `NORMAL`/`SLIP` 汉字、打滑轮速虚影与 `slip_zone` 矩形）。
+- 车壳来自 URDF：`sim_explore*.sh` 与 `sim_slip.sh` 会自动起
   `fishbot_bringup urdf2tf.launch.py`（robot_state_publisher 提供
   `/robot_description` 和 `base_link→laser_frame` 静态 TF）；建图类场景
   （`sim_mapping*.sh`）经由 `mapping.launch.py` 本来就带。
@@ -85,8 +99,5 @@ python3 -c "import simcore; simcore.write_templates()"
 ## 隔离要点
 
 - 沙盒有自己的 `ROS_DOMAIN_ID` 和 `~/mybot_sim/ws`，`rm -rf ~/mybot_sim` 即重置。
-- 场景脚本优先 `source ~/fishbot_full_ws/install/setup.bash`（sync_vm 更新的是那边），
-  只有它不存在时才退回沙盒自己的 ws——否则会跑到旧 mock（没有 IMU/真值）。
-- 场景必须用 `simcore.py stop` 停；**手工 `ros2 run` 起的节点不会被它收掉**，
-  残留的第二个 mock/slip 会让 `/odom`、`/odom_guarded` 出现两个发布者，
-  沙盒指标全部失真（曾导致守卫位姿跳到 (-8, 4.8)、ATE 虚高 25 m）。
+- 场景脚本先 source `~/fishbot_full_ws/install/setup.bash`，再叠加 `$MYBOT_SIM_ROOT/ws/install/local_setup.bash`（如有沙盒本地编译产物会优先覆盖生效）。
+- 停止场景请用 `simcore.py stop`（或 GUI「停止」/「清理」）；只清理带 `MYBOT_SIM=1` 且同 `ROS_DOMAIN_ID` 的进程，不会误伤真机栈。

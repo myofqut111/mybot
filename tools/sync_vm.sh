@@ -32,6 +32,8 @@ fishbot_mapping fishbot_patrol"
 
 STAGE="$ROOT/dist_vm"
 TAR="$STAGE/fishbot_src.tar.gz"
+SANDBOX_TAR="$STAGE/sandbox_tools.tar.gz"
+SANDBOX_FILES="simcore.py sim_gui.py fault_bridge.py bench.py break_demo.py sandbox.rviz README.md"
 
 echo "== 1/5 本地打包（mybot_* → fishbot_*）=="
 # 找一个真的能跑 python 的解释器：git-bash 里的 python3/python 可能是
@@ -53,15 +55,24 @@ PYTHON="$(pick_python)" || {
   echo "  PYTHON=/c/Users/你的用户名/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe bash tools/sync_vm.sh"
   exit 1; }
 echo "  用 $PYTHON"
-rm -f "$TAR"                       # 先删旧包，打包失败时不会误传上一次的
+rm -f "$TAR" "$SANDBOX_TAR"          # 先删旧包，打包失败时不会误传上一次的
 (cd "$ROOT" && "$PYTHON" tools/sync_vm.py --out "$STAGE" | tail -3) || {
   echo "打包失败（需要能跑 tools/sync_vm.py 的 python）"; exit 1; }
 [ -f "$TAR" ] || { echo "没生成 $TAR"; exit 1; }
+if [ -d "$ROOT/tools/sandbox" ]; then
+  (cd "$ROOT/tools/sandbox" && tar czf "$SANDBOX_TAR" $SANDBOX_FILES) || {
+    echo "沙盒脚本打包失败"; exit 1; }
+fi
 
 echo "== 2/5 传到 $HOST =="
 scp -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
     "$TAR" "$USER_NAME@$HOST:/tmp/fishbot_src.tar.gz" || {
   echo "传输失败：先确认 $HOST 能 ssh 上去"; exit 1; }
+if [ -f "$SANDBOX_TAR" ]; then
+  scp -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+      "$SANDBOX_TAR" "$USER_NAME@$HOST:/tmp/sandbox_tools.tar.gz" || {
+    echo "沙盒脚本传输失败"; exit 1; }
+fi
 
 echo "== 3/5 备份旧 src 并解包 =="
 ssh -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
@@ -79,6 +90,11 @@ ssh -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
         cp -a \"\$d\" \"src/\$name\"
       done
       echo \"  解包完成：\$(ls src | wc -l) 个包\"
+      if [ -f /tmp/sandbox_tools.tar.gz ]; then
+        mkdir -p \"$WS/tools/sandbox\"
+        tar xzf /tmp/sandbox_tools.tar.gz -C \"$WS/tools/sandbox\"
+        echo \"  沙盒脚本已同步到 $WS/tools/sandbox\"
+      fi
     " || { echo "解包失败"; exit 1; }
 
 echo "== 4/5 colcon build =="

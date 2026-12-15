@@ -17,7 +17,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -52,18 +52,24 @@ def generate_launch_description():
         }.items(),
     )
 
-    explore_node = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(explore_share, 'launch', 'explore.launch.py')),
-        condition=IfCondition(explore),
-        launch_arguments={
-            'drive': 'true',
-            'autostart': autostart,
-            # 和 mybot_slip 同跑：关掉探索自带的打滑检测与 /scan 门控
-            'slip_enabled': 'false',
-            'scan_gate_enabled': 'false',
-        }.items(),
-    )
+    def _explore(context):
+        custom = LaunchConfiguration('explore_params_file').perform(context).strip()
+        params_file = custom or os.path.join(explore_share, 'config', 'explore.yaml')
+        return [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(explore_share, 'launch', 'explore.launch.py')),
+            condition=IfCondition(explore),
+            launch_arguments={
+                'params_file': params_file,
+                'drive': 'true',
+                'autostart': autostart,
+                # 和 mybot_slip 同跑：关掉探索自带的打滑检测与 /scan 门控
+                'slip_enabled': 'false',
+                'scan_gate_enabled': 'false',
+            }.items(),
+        )]
+
+    explore_node = OpaqueFunction(function=_explore)
 
     return LaunchDescription([
         DeclareLaunchArgument('rviz', default_value='true',
@@ -80,6 +86,8 @@ def generate_launch_description():
                               description='true=开激光速度估计，喂 EKF 做打滑判据'),
         DeclareLaunchArgument('slam_params_file', default_value='',
                               description='slam_toolbox 参数文件，空=用包内默认'),
+        DeclareLaunchArgument('explore_params_file', default_value='',
+                              description='探索参数文件，空=用包内默认'),
         robot,
         explore_node,
     ])
