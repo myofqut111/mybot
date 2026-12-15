@@ -20,10 +20,12 @@ def _read(rel):
 
 
 class LaunchPackageNameTest(unittest.TestCase):
-    def test_launch_uses_mybot_slip(self):
+    def test_launch_matches_package_dir_name(self):
+        import re
         src = _read(os.path.join('launch', 'slip.launch.py'))
-        self.assertNotIn("package='fishbot_slip'", src)
-        self.assertEqual(src.count("package='mybot_slip'"), 3)
+        pkg = os.path.basename(ROOT)
+        pkgs = re.findall(r"package='([^']+)'", src)
+        self.assertEqual(pkgs, [pkg, pkg, pkg])
 
 
 class ExecutorContractTest(unittest.TestCase):
