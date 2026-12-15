@@ -182,5 +182,60 @@ class TestStepGuarded(unittest.TestCase):
                            % (y_before, pose[1]))
 
 
+class TestPlanPathMarginRecovery(unittest.TestCase):
+    """车停在碰撞半径(0.18m)与规划余量(0.30m)之间时，仍应能脱困规划。"""
+
+    def setUp(self):
+        self.data, self.w, self.h, self.meta, self.collision_blocked = _grid(0.18)
+        _, _, _, _, self.plan_blocked = _grid(0.30)
+
+    def _cell(self, x, y):
+        return mock_world.world_to_cell(
+            x, y, RES, self.meta['origin_x'], self.meta['origin_y'])
+
+    def test_nearest_unblocked_finds_adjacent_free_cell(self):
+        # 左墙内表面 0.10m；x=0.32m 距墙 0.22m：在 0.18m 碰撞栅格外，但在 0.30m 规划栅格内
+        margin_cell = self._cell(0.32, 2.0)
+        self.assertEqual(self.collision_blocked[margin_cell[1] * self.w + margin_cell[0]], 0)
+        self.assertEqual(self.plan_blocked[margin_cell[1] * self.w + margin_cell[0]], 1)
+        snapped = mock_world.nearest_unblocked(self.plan_blocked, self.w, self.h, margin_cell, max_r=6)
+        self.assertIsNotNone(snapped)
+        self.assertEqual(self.plan_blocked[snapped[1] * self.w + snapped[0]], 0)
+
+    def test_plan_path_recovers_from_margin_start(self):
+        start = self._cell(0.32, 2.0)
+        goal = self._cell(2.0, 2.0)
+        self.assertIsNone(mock_world.astar(self.plan_blocked, self.w, self.h, start, goal))
+        path, used_blocked = mock_world.plan_path(
+            self.plan_blocked, self.collision_blocked, self.w, self.h, start, goal)
+        self.assertIsNotNone(path)
+        self.assertEqual(path[-1], goal)
+        for col, row in path:
+            self.assertEqual(used_blocked[row * self.w + col], 0)
+            self.assertEqual(self.collision_blocked[row * self.w + col], 0)
+
+    def test_plan_path_still_rejects_goal_inside_wall(self):
+        start = self._cell(2.0, 2.0)
+        wall_goal = self._cell(0.05, 0.05)
+        path, _ = mock_world.plan_path(
+            self.plan_blocked, self.collision_blocked, self.w, self.h, start, wall_goal)
+        self.assertIsNone(path)
+
+    def test_nearest_unblocked_handles_oob_and_all_blocked(self):
+        all_blk = bytearray([1] * (10 * 10))
+        self.assertIsNone(mock_world.nearest_unblocked(all_blk, 10, 10, (5, 5), max_r=3))
+        self.assertIsNone(mock_world.nearest_unblocked(all_blk, 10, 10, (-50, -50), max_r=2))
+
+    def test_plan_path_accepts_goal_in_margin_ring(self):
+        start = self._cell(2.0, 2.0)
+        margin_goal = self._cell(0.32, 2.0)
+        path, used_blocked = mock_world.plan_path(
+            self.plan_blocked, self.collision_blocked, self.w, self.h, start, margin_goal)
+        self.assertIsNotNone(path)
+        for col, row in path:
+            self.assertEqual(self.collision_blocked[row * self.w + col], 0)
+            self.assertEqual(used_blocked[row * self.w + col], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

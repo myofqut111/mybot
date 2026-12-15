@@ -196,6 +196,223 @@ def summarize(scenario, seconds, est_src, series, map_msg, end_ts=None):
     }
 
 
+def _downsample(points, max_n=180):
+    """均匀抽稀时序/轨迹点，始终保留首尾点。"""
+    if not points or len(points) <= max_n or max_n < 2:
+        return list(points or [])
+    last = len(points) - 1
+    out = []
+    for i in range(max_n):
+        idx = int(round(i * last / float(max_n - 1)))
+        out.append(points[idx])
+    return out
+
+
+def extract_fault_spans(fault_events, t0, end_ts=None):
+    """从 /sim/fault_stats 时序中提取故障开启区间 [[t0_rel, t1_rel, label], ...]。"""
+    events = sorted((fault_events or []), key=lambda row: row[0])
+    if not events:
+        return []
+    spans = []
+    cur_label = ""
+    cur_start = None
+    for row in events:
+        t = float(row[0])
+        names = row[1] or []
+        label = "+".join(sorted(str(n) for n in names))
+        if label != cur_label:
+            if cur_label and cur_start is not None:
+                spans.append([round(max(0.0, cur_start - t0), 2),
+                              round(max(0.0, t - t0), 2), cur_label])
+            cur_label = label
+            cur_start = t if label else None
+    tail = float(end_ts) if end_ts is not None else float(events[-1][0])
+    if cur_label and cur_start is not None:
+        spans.append([round(max(0.0, cur_start - t0), 2),
+                      round(max(0.0, max(tail, cur_start) - t0), 2), cur_label])
+    return spans
+
+
+def _map_ratios(map_msg):
+    """返回 (known_ratio, isolated_ratio)。"""
+    if map_msg is None:
+        return None, None
+    info = map_msg.info
+    data = map_msg.data
+    total = len(data)
+    if total == 0:
+        return None, None
+    res = info.resolution
+    ox, oy = info.origin.position.x, info.origin.position.y
+    known = 0
+    cells = []
+    for idx, value in enumerate(data):
+        if value >= 0:
+            known += 1
+        if value >= 65:
+            cells.append((ox + (idx % info.width + 0.5) * res,
+                          oy + (idx // info.width + 0.5) * res))
+    iso, _ = map_metrics(cells, res)
+    known_ratio = float(known) / float(total)
+    iso_ratio = (float(iso) / float(len(cells))) if cells else 0.0
+    return known_ratio, iso_ratio
+
+
+def build_report(scenario, seconds, est_src, series, map_msg, label='',
+                 faults=None, explore_snap=None, fault_events=None,
+                 map_timeline=None, end_ts=None):
+    """生成可供 CLI 对比与 GUI 绘图的完整 JSON 报告 {meta, metrics, series}。"""
+    row = summarize(scenario, seconds, est_src, series, map_msg, end_ts=end_ts)
+    truth = _sorted(series.get('truth') or [])
+    est = _sorted(series.get('est') or [])
+    cmds = _sorted(series.get('cmd') or [])
+    states = _sorted(series.get('states') or [])
+    fevents = sorted((fault_events or []), key=lambda item: item[0])
+    mtline = sorted((map_timeline or []), key=lambda item: item[0])
+
+    starts = [seq[0][0] for seq in (truth, est, cmds, states, fevents, mtline) if seq]
+    t0 = min(starts) if starts else 0.0
+    if end_ts is None:
+        end_ts = series.get('_end_ts')
+    if end_ts is None:
+        tails = [seq[-1][0] for seq in (truth, est, cmds, states, fevents, mtline) if seq]
+        end_ts = max(tails) if tails else t0
+
+    t_ate = []
+    if truth and est:
+        for t, x, y in est:
+            ref = _lerp(truth, t)
+            if ref is None:
+                continue
+            t_ate.append([round(max(0.0, t - t0), 2),
+                          round(math.hypot(x - ref[0], y - ref[1]), 4)])
+
+    t_map = [[round(max(0.0, t - t0), 2), round(k * 100.0, 2), round(iso * 100.0, 2)]
+             for t, k, iso in mtline]
+
+    scan_recv, scan_dropped = 0, 0
+    if fevents:
+        scan_recv = int(fevents[-1][2])
+        scan_dropped = int(fevents[-1][4])
+
+    exp = dict(explore_snap or {})
+    metrics = {
+        'ate_rmse_m': float(row['ate_rmse_m']),
+        'ate_max_m': float(row['ate_max_m']),
+        'slip_events': int(row['slip_events']),
+        'slip_s': float(row['slip_s']),
+        'min_clearance_m': float(row['min_clearance_m']) if row.get('min_clearance_m') not in (None, '') else None,
+        'jerk_rms': float(row['jerk_rms']),
+        'map_known': float(row['map_known']) if row.get('map_known') not in (None, '') else None,
+        'map_isolated': float(row['map_isolated']) if row.get('map_isolated') not in (None, '') else None,
+        'scan_recv': scan_recv,
+        'scan_dropped': scan_dropped,
+        'explore_goals': int(exp.get('goals', 0)) if exp else None,
+        'explore_succeeded': int(exp.get('succeeded', 0)) if exp else None,
+        'explore_failed': int(exp.get('failed', 0)) if exp else None,
+        'explore_distance_m': float(exp.get('distance_m', 0.0)) if exp else None,
+    }
+    return {
+        'meta': {
+            'scenario': scenario,
+            'label': label or scenario,
+            'seconds': float(seconds),
+            'elapsed_s': round(max(0.0, end_ts - t0), 1),
+            'est': est_src,
+            'faults': dict(faults or {}),
+            'time': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        },
+        'metrics': metrics,
+        'series': {
+            'truth_xy': _downsample([[round(x, 3), round(y, 3)] for _, x, y in truth], 180),
+            'est_xy': _downsample([[round(x, 3), round(y, 3)] for _, x, y in est], 180),
+            't_ate': _downsample(t_ate, 180),
+            't_map': _downsample(t_map, 180),
+            'fault_spans': extract_fault_spans(fevents, t0, end_ts),
+        },
+    }
+
+
+COMPARE_SPEC = (
+    ('ate_rmse_m', '定位平均误差 (ATE RMSE)', 'm', 1.0, 'lower', 3),
+    ('ate_max_m', '最大定位误差 (ATE Max)', 'm', 1.0, 'lower', 3),
+    ('slip_events', '打滑/异常次数', '次', 1.0, 'lower', 0),
+    ('slip_s', '异常累计时长', 's', 1.0, 'lower', 1),
+    ('map_known', '地图已知覆盖率', '%', 100.0, 'higher', 1),
+    ('map_isolated', '孤立障碍噪点率', '%', 100.0, 'lower', 1),
+    ('min_clearance_m', '最近障碍净距', 'm', 1.0, 'higher', 2),
+    ('jerk_rms', '速度加加速度 (Jerk)', 'm/s²', 1.0, 'lower', 2),
+    ('scan_dropped', '故障桥丢帧数', '帧', 1.0, 'lower', 0),
+    ('explore_succeeded', '探索完成目标数', '个', 1.0, 'higher', 0),
+    ('explore_failed', '探索失败目标数', '个', 1.0, 'lower', 0),
+    ('explore_distance_m', '探索行驶里程', 'm', 1.0, 'neutral', 1),
+)
+
+
+def compare_reports(baseline, fault):
+    """对比基线(A)与故障组(B)，返回带增减与退化/改善标注的明细列表。"""
+    bm = (baseline or {}).get('metrics') or {}
+    fm = (fault or {}).get('metrics') or {}
+    rows = []
+    for key, label, unit, scale, direction, digits in COMPARE_SPEC:
+        bv_raw = bm.get(key)
+        fv_raw = fm.get(key)
+        bv = (float(bv_raw) * scale) if bv_raw is not None else None
+        fv = (float(fv_raw) * scale) if fv_raw is not None else None
+        delta = (fv - bv) if (bv is not None and fv is not None) else None
+        delta_pct = None
+        if delta is not None and bv is not None and abs(bv) > 1e-9:
+            delta_pct = (delta / abs(bv)) * 100.0
+        status = 'info'
+        if delta is not None:
+            tol = 0.5 * (10 ** (-digits)) if digits > 0 else 0.0
+            if abs(delta) <= max(tol, 1e-9):
+                status = 'same'
+            elif direction == 'lower':
+                status = 'worse' if delta > 0 else 'better'
+            elif direction == 'higher':
+                status = 'worse' if delta < 0 else 'better'
+            else:
+                status = 'info'
+        rows.append({
+            'key': key,
+            'label': label,
+            'unit': unit,
+            'digits': digits,
+            'direction': direction,
+            'base': bv,
+            'fault': fv,
+            'delta': delta,
+            'delta_pct': delta_pct,
+            'status': status,
+        })
+    return rows
+
+
+def format_compare_markdown(rows, baseline=None, fault=None):
+    bname = ((baseline or {}).get('meta') or {}).get('label') or '基线(A)'
+    fname = ((fault or {}).get('meta') or {}).get('label') or '故障(B)'
+    lines = [
+        '| 指标 | %s | %s | 差异 (B - A) | 评价 |' % (bname, fname),
+        '|---|---:|---:|---:|---|',
+    ]
+    tag_map = {'worse': '退化', 'better': '改善', 'same': '持平', 'info': '-'}
+    for r in rows:
+        d = r['digits']
+        fmt = '%%.%df%%s' % d
+        btxt = (fmt % (r['base'], r['unit'])) if r['base'] is not None else '-'
+        ftxt = (fmt % (r['fault'], r['unit'])) if r['fault'] is not None else '-'
+        if r['delta'] is None:
+            dtxt = '-'
+        else:
+            dtxt = ('%%+.%df%%s' % d) % (r['delta'], r['unit'])
+            if r['delta_pct'] is not None:
+                dtxt += ' (%+.0f%%)' % r['delta_pct']
+        lines.append('| %s | %s | %s | %s | %s |'
+                     % (r['label'], btxt, ftxt, dtxt, tag_map.get(r['status'], '-')))
+    return '\n'.join(lines)
+
+
 # ------------------------------------------------------------------ 采集
 class Collector(object):
     """按话题收时间序列；rclpy 只在真正采集时才导入，--selftest 不依赖 ROS。"""
@@ -214,8 +431,13 @@ class Collector(object):
         self.series = {'truth': [], 'filtered': [], 'guarded': [], 'odom': [],
                        'cmd': [], 'states': []}
         self.map_msg = None
+        self._last_map_sig = None
         self._end_ts = None
         self._final_map = None
+        self.fault_events = []
+        self.map_timeline = []
+        self._last_map_sample_ts = 0.0
+        self.explore_snap = {}
         node = self._node
         node.create_subscription(PoseStamped, '/sim/ground_truth',
                                  self._on_truth, 10)
@@ -229,6 +451,8 @@ class Collector(object):
                                  qos_profile_sensor_data)
         node.create_subscription(Twist, '/cmd_vel', self._on_cmd, 10)
         node.create_subscription(String, '/slip/state', self._on_state, 20)
+        node.create_subscription(String, '/sim/fault_stats', self._on_fault_stats, 10)
+        node.create_subscription(String, '/explore/status', self._on_explore_status, 10)
         latched = False
         try:
             latched = (DurabilityPolicy.TRANSIENT_LOCAL,
@@ -240,6 +464,7 @@ class Collector(object):
             qos.durability = latched[0]
             qos.reliability = latched[1]
             node.create_subscription(OccupancyGrid, '/map', self._on_map, qos)
+        node.create_subscription(OccupancyGrid, '/map', self._on_map, 1)
 
     # ---- 回调
     def _on_truth(self, msg):
@@ -275,19 +500,75 @@ class Collector(object):
         self.series['states'].append((time.time(), name))
 
     def _on_map(self, msg):
+        stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
+        sig = (
+            getattr(stamp, 'sec', None),
+            getattr(stamp, 'nanosec', None),
+            len(getattr(msg, 'data', ()) or ()),
+        )
+        if sig[0] is not None and sig == self._last_map_sig:
+            return
+        self._last_map_sig = sig
         self.map_msg = msg
+        now = time.time()
+        if now - self._last_map_sample_ts >= 1.0:
+            self._last_map_sample_ts = now
+            known_r, iso_r = _map_ratios(msg)
+            if known_r is not None:
+                self.map_timeline.append((now, known_r, iso_r or 0.0))
+
+    def _on_fault_stats(self, msg):
+        try:
+            data = json.loads(msg.data or '{}')
+        except Exception:                                  # noqa: BLE001
+            return
+        active = sorted((data.get('active') or {}).keys())
+        counts = data.get('counts') or {}
+        recv_tot = sum(int((v or {}).get('recv', 0)) for v in counts.values())
+        sent_tot = sum(int((v or {}).get('sent', 0)) for v in counts.values())
+        drop_tot = sum(int((v or {}).get('dropped', 0)) for v in counts.values())
+        self.fault_events.append((time.time(), active, recv_tot, sent_tot, drop_tot))
+
+    def _on_explore_status(self, msg):
+        try:
+            data = json.loads(msg.data or '{}')
+        except Exception:                                  # noqa: BLE001
+            return
+        if isinstance(data, dict):
+            self.explore_snap = data
 
     # ---- 运行
-    def spin(self, seconds):
+    def spin(self, seconds, live_out='', scenario='', label='', faults=None,
+             live_interval_s=1.5):
         from rclpy.executors import SingleThreadedExecutor
         executor = SingleThreadedExecutor()
         executor.add_node(self._node)
         deadline = time.time() + seconds
+        last_flush = 0.0
         try:
             while time.time() < deadline:
                 executor.spin_once(timeout_sec=0.1)
+                if live_out and time.time() - last_flush >= live_interval_s:
+                    last_flush = time.time()
+                    est_src, s_copy, m_msg = self.result()
+                    rep = build_report(
+                        scenario or 'live', seconds, est_src, s_copy, m_msg,
+                        label=label or '当前运行', faults=faults,
+                        explore_snap=self.explore_snap,
+                        fault_events=self.fault_events,
+                        map_timeline=self.map_timeline, end_ts=last_flush)
+                    _write_json_atomic(live_out, rep)
         finally:
             self._end_ts = time.time()
+            if live_out:
+                est_src, s_copy, m_msg = self.result()
+                rep = build_report(
+                    scenario or 'live', seconds, est_src, s_copy, m_msg,
+                    label=label or '当前运行', faults=faults,
+                    explore_snap=self.explore_snap,
+                    fault_events=self.fault_events,
+                    map_timeline=self.map_timeline, end_ts=self._end_ts)
+                _write_json_atomic(live_out, rep)
             executor.shutdown()
             self._node.destroy_node()
             self._rclpy.try_shutdown()
@@ -349,7 +630,25 @@ def _simcore(*args):
     return subprocess.run(cmd, env=_env()).returncode
 
 
-def run_once(scenario, seconds, warmup, no_run=False):
+def _write_json_atomic(path, payload):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _read_faults_file():
+    path = os.path.join(_sim_root_env(), 'faults.json')
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:                                      # noqa: BLE001
+        return {}
+
+
+def run_once(scenario, seconds, warmup, no_run=False, live_out='', label=''):
     # 采集节点必须和场景在同一个 ROS_DOMAIN_ID 下，否则收不到任何话题
     domain = _sim_domain()
     if domain is not None:
@@ -361,8 +660,13 @@ def run_once(scenario, seconds, warmup, no_run=False):
     try:
         time.sleep(warmup)
         collector = Collector()
-        collector.spin(seconds)
-        return collector.result()
+        faults = _read_faults_file()
+        collector.spin(seconds, live_out=live_out, scenario=scenario,
+                       label=label, faults=faults)
+        est_src, series, map_msg = collector.result()
+        return (est_src, series, map_msg,
+                collector.explore_snap, collector.fault_events,
+                collector.map_timeline, faults)
     finally:
         if not no_run:
             _simcore('stop')
@@ -407,16 +711,41 @@ def main():
     parser.add_argument('--csv', default='')
     parser.add_argument('--no-run', action='store_true',
                         help='场景已经在跑，只采集不再启停')
+    parser.add_argument('--series-out', default='',
+                        help='输出完整时序与统计 JSON（供 GUI/对照绘图）')
+    parser.add_argument('--live-out', default='',
+                        help='采集过程中周期刷新实时快照 JSON')
+    parser.add_argument('--label', default='',
+                        help='报告标签（如 无故障基线 / 故障注入）')
+    parser.add_argument('--compare', nargs=2, metavar=('BASE_JSON', 'FAULT_JSON'),
+                        default=None, help='直接对比两份报告 JSON 并打印差异表')
     parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
     if args.selftest:
         selftest()
         return 0
-    est_src, series, map_msg = run_once(args.scenario, args.seconds,
-                                        args.warmup, args.no_run)
+    if args.compare:
+        with open(args.compare[0], encoding='utf-8') as fh:
+            base_rep = json.load(fh)
+        with open(args.compare[1], encoding='utf-8') as fh:
+            fault_rep = json.load(fh)
+        diff_rows = compare_reports(base_rep, fault_rep)
+        print(format_compare_markdown(diff_rows, base_rep, fault_rep))
+        return 0
+    est_src, series, map_msg, explore_snap, fault_events, map_timeline, faults = run_once(
+        args.scenario, args.seconds, args.warmup, args.no_run,
+        live_out=args.live_out, label=args.label)
     row = summarize(args.scenario, args.seconds, est_src, series, map_msg)
     print(' | '.join(COLUMNS))
     print(' | '.join(str(row.get(k, '')) for k in COLUMNS))
+    if args.series_out:
+        rep = build_report(
+            args.scenario, args.seconds, est_src, series, map_msg,
+            label=args.label, faults=faults, explore_snap=explore_snap,
+            fault_events=fault_events, map_timeline=map_timeline,
+            end_ts=series.get('_end_ts'))
+        _write_json_atomic(args.series_out, rep)
+        print('完整报告已写入 %s' % args.series_out)
     if args.csv:
         exists = os.path.exists(args.csv)
         with open(args.csv, 'a', newline='', encoding='utf-8') as fh:

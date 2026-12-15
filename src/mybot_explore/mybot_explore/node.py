@@ -1085,16 +1085,43 @@ class ExplorerNode(Node):
 
     # ------------------------------------------------------------------ 输出
     def _publish_markers(self, grid, pose):
+        if self._explorer.finished():
+            self._markers.publish(self._marker_array([]))
+            self._poses.publish(self._pose_array([]))
+            self._black_markers.publish(self._blacklist_array())
+            return
+
         candidates = []
         if grid is not None:
-            candidates = frontier.find_frontiers(
-                grid,
-                robot_xy=(pose[0], pose[1]) if pose else None,
-                min_size=int(self.get_parameter('min_size').value),
-                unknown_radius_m=float(self.get_parameter('unknown_radius_m').value),
-                max_candidates=int(self.get_parameter('max_candidates').value),
-                w_distance=float(self.get_parameter('w_distance').value),
-                w_gain=float(self.get_parameter('w_gain').value))
+            drive = bool(self.get_parameter('drive').value)
+            if drive and self._explorer.state != explorer_mod.IDLE:
+                candidates = self._explorer.find_candidates(grid, pose)
+            else:
+                p = self._explorer_params()
+                grid_for_plan = grid
+                if p.get('seal_gaps') and p.get('seal_radius_m', 0) > 0:
+                    grid_for_plan = frontier.seal_gaps(
+                        grid, p['seal_radius_m'], p['occupied_thresh'])
+                candidates = frontier.find_frontiers(
+                    grid_for_plan,
+                    robot_xy=(pose[0], pose[1]) if pose else None,
+                    min_size=int(p['min_size']),
+                    occupied_thresh=int(p['occupied_thresh']),
+                    unknown_radius_m=float(p['unknown_radius_m']),
+                    max_candidates=int(p['max_candidates']),
+                    w_distance=float(p['w_distance']),
+                    w_gain=float(p['w_gain']),
+                    visited=self._explorer.visited,
+                    blacklist=self._explorer.blacklist,
+                    blacklist_radius_m=float(p['blacklist_radius_m']),
+                    min_goal_distance_m=float(p['min_goal_distance_m']),
+                    max_goal_distance_m=float(p['max_goal_distance_m']),
+                    min_separation_m=float(p['min_separation_m']),
+                    goal_clearance_m=float(p['goal_clearance_m']),
+                    reach_clearance_m=(
+                        float(p['traversable_clearance_m']) if pose else 0.0),
+                    reach_search_m=float(p['reach_search_m']))
+                candidates = [c for c in candidates if grid.contains(c['gx'], c['gy'])]
 
         self._markers.publish(self._marker_array(candidates))
         self._poses.publish(self._pose_array(candidates))

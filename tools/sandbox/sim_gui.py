@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench                                       # noqa: E402
 import simcore                                     # noqa: E402
 
 BG = "#171a1f"
@@ -67,6 +68,38 @@ def line_level_tag(line):
     return ""
 
 
+def world_to_canvas(x, y, w, h, pad=18, x_range=(0.0, 10.0), y_range=(0.0, 10.0)):
+    """把世界坐标 (x, y)（Y 向上）映射到 Canvas 像素坐标（Y 向下）。"""
+    x0, x1 = float(x_range[0]), float(x_range[1])
+    y0, y1 = float(y_range[0]), float(y_range[1])
+    span_x = max(x1 - x0, 1e-6)
+    span_y = max(y1 - y0, 1e-6)
+    usable_w = max(float(w) - 2.0 * pad, 1.0)
+    usable_h = max(float(h) - 2.0 * pad, 1.0)
+    scale = min(usable_w / span_x, usable_h / span_y)
+    ox = (float(w) - span_x * scale) * 0.5
+    oy = (float(h) - span_y * scale) * 0.5
+    cx = ox + (float(x) - x0) * scale
+    cy = float(h) - (oy + (float(y) - y0) * scale)
+    return cx, cy
+
+
+def series_to_canvas(points, w, h, pad=28, x_max=1.0, y_max=1.0):
+    """把 [[t, val], ...] 映射到折线图 Canvas 像素坐标列表。"""
+    if not points:
+        return []
+    xm = max(float(x_max), 1e-6)
+    ym = max(float(y_max), 1e-6)
+    usable_w = max(float(w) - 2.0 * pad, 1.0)
+    usable_h = max(float(h) - 2.0 * pad, 1.0)
+    out = []
+    for t, val in points:
+        cx = pad + (min(max(float(t), 0.0), xm) / xm) * usable_w
+        cy = float(h) - pad - (min(max(float(val), 0.0), ym) / ym) * usable_h
+        out.append((cx, cy))
+    return out
+
+
 class SandboxApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -92,6 +125,16 @@ class SandboxApp(tk.Tk):
         self.auto_rviz = tk.BooleanVar(value=bool(self.state_data.get("auto_rviz", True)))
         self._rviz_proc = None
         self._auto_rviz_after_id = None
+        self._telemetry_proc = None
+        self._live_report_path = None
+        self._live_report_mtime = 0.0
+        self._live_poll_at = 0.0
+        self._live_report = None
+        self._compare_base = None
+        self._compare_fault = None
+        self._right_tab = "log"
+        self._curve_mode = tk.StringVar(value="ate")
+        self._ab_duration = tk.StringVar(value="35")
         self.running = False
         self._busy_task = False
         self._close_after_busy = False
@@ -104,6 +147,8 @@ class SandboxApp(tk.Tk):
         self.reload_scenarios()
         self.reload_params()
         self.reload_faults()
+        self._load_saved_compare()
+        self._redraw_compare()
         self._sync_initial_run_state()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(80, self._drain_ui_queue)
@@ -271,22 +316,51 @@ class SandboxApp(tk.Tk):
 
     # 故障
     def _build_faults(self, parent):
-        card = self._card(parent, "故障注入", "扫 faults/", row=2)
+        card = tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        card.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
+        head = tk.Frame(card, bg=PANEL)
+        head.pack(side="top", fill="x", padx=12, pady=(10, 4))
+        tk.Label(head, text="故障注入", bg=PANEL, fg=INK,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        tk.Button(head, text="无故障重跑", command=self.on_rerun_baseline,
+                  bg=GRIP, fg="white", relief="flat", font=FONT_S,
+                  padx=8, pady=2, cursor="hand2").pack(side="right", padx=(4, 0))
+        tk.Button(head, text="清空故障", command=self.on_clear_faults,
+                  bg=GREY_BTN, fg=INK, relief="flat", font=FONT_S,
+                  padx=8, pady=2, cursor="hand2").pack(side="right")
         self.fault_box = tk.Frame(card, bg=PANEL)
         self.fault_box.pack(side="top", fill="x", padx=12, pady=(0, 8))
-        tk.Label(card, text="faults/ 里的脚本会被动态执行，别放来路不明的代码",
-                 bg=PANEL, fg="#c9635a", font=FONT_S, anchor="w").pack(
+        tk.Label(card, text="勾选即时生效；「无故障重跑」可一键清空故障并从初始地图重跑对照",
+                 bg=PANEL, fg=DIM, font=FONT_S, anchor="w").pack(
                      side="top", fill="x", padx=12, pady=(0, 10))
 
-    # 日志
+    # 日志与监控对照
     def _build_log(self, parent):
         card = tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
         card.grid(row=0, column=1, sticky="nsew")
-        head = tk.Frame(card, bg=PANEL)
-        head.pack(side="top", fill="x", padx=12, pady=(10, 6))
-        tk.Label(head, text="日志", bg=PANEL, fg=INK,
-                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
 
+        tabs = tk.Frame(card, bg=PANEL)
+        tabs.pack(side="top", fill="x", padx=12, pady=(10, 6))
+        self.btn_tab_log = tk.Button(
+            tabs, text="实时日志", command=lambda: self._switch_right_tab("log"),
+            bg=GRIP, fg="white", relief="flat", font=FONT_S, padx=14, pady=4,
+            cursor="hand2")
+        self.btn_tab_log.pack(side="left", padx=(0, 6))
+        self.btn_tab_cmp = tk.Button(
+            tabs, text="监控与对照", command=lambda: self._switch_right_tab("compare"),
+            bg=GREY_BTN, fg=DIM, relief="flat", font=FONT_S, padx=14, pady=4,
+            cursor="hand2")
+        self.btn_tab_cmp.pack(side="left")
+
+        self.right_stack = tk.Frame(card, bg=PANEL)
+        self.right_stack.pack(side="top", fill="both", expand=True)
+
+        # ---- Tab 1: 日志 ----
+        self.log_pane = tk.Frame(self.right_stack, bg=PANEL)
+        self.log_pane.pack(fill="both", expand=True)
+
+        head = tk.Frame(self.log_pane, bg=PANEL)
+        head.pack(side="top", fill="x", padx=12, pady=(2, 6))
         for name in SOURCES:
             tk.Radiobutton(head, text=name, value=name, variable=self.log_filter,
                            command=self._redraw_log, bg=PANEL, fg=DIM,
@@ -308,10 +382,10 @@ class SandboxApp(tk.Tk):
         search.bind("<KeyRelease>", lambda e: self._redraw_log())
         tk.Label(head, text="关键字", bg=PANEL, fg=DIM, font=FONT_S).pack(side="right", padx=6)
 
-        self.log_text = tk.Text(card, bg="#0f1216", fg="#cfd8e3", font=MONO,
+        self.log_text = tk.Text(self.log_pane, bg="#0f1216", fg="#cfd8e3", font=MONO,
                                 relief="flat", wrap="none", insertbackground=INK)
         self.log_text.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=(0, 12))
-        sb = tk.Scrollbar(card, orient="vertical", command=self.log_text.yview)
+        sb = tk.Scrollbar(self.log_pane, orient="vertical", command=self.log_text.yview)
         sb.pack(side="right", fill="y", pady=(0, 12), padx=(0, 4))
         self.log_text.configure(yscrollcommand=sb.set)
         self.log_text.tag_configure("err", foreground="#ff7b72")
@@ -320,6 +394,82 @@ class SandboxApp(tk.Tk):
         self.log_text.tag_configure("dim", foreground="#5c6672")
         self.log_text.insert("end", "还没有日志：点「启动」跑一个场景，这里会实时滚动。\n", "dim")
         self._placeholder = True
+
+        # ---- Tab 2: 监控与对照 ----
+        self.compare_pane = tk.Frame(self.right_stack, bg=PANEL)
+        self._build_compare_pane(self.compare_pane)
+
+    def _build_compare_pane(self, parent):
+        ctrl = tk.Frame(parent, bg=PANEL)
+        ctrl.pack(side="top", fill="x", padx=12, pady=(2, 6))
+        for text, cmd, color in (
+                ("记为基线(A)", self.on_mark_baseline, GREY_BTN),
+                ("记为故障组(B)", self.on_mark_fault, GREY_BTN),
+                ("一键A/B自动对照", self.on_run_ab_compare, GREEN),
+                ("清对照", self.on_clear_compare, GREY_BTN)):
+            tk.Button(ctrl, text=text, command=cmd, bg=color, fg="white",
+                      relief="flat", font=FONT_S, padx=10, pady=3,
+                      cursor="hand2").pack(side="left", padx=(0, 5))
+
+        tk.Label(ctrl, text="时长(s)", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(6, 2))
+        dur_menu = tk.OptionMenu(ctrl, self._ab_duration, "30", "35", "45", "60")
+        dur_menu.configure(bg=GREY_BTN, fg=INK, relief="flat", highlightthickness=0, font=FONT_S)
+        dur_menu["menu"].configure(bg=PANEL, fg=INK)
+        dur_menu.pack(side="left", padx=(0, 8))
+
+        tk.Radiobutton(ctrl, text="ATE(t)", value="ate", variable=self._curve_mode,
+                       command=self._redraw_compare, bg=PANEL, fg=DIM,
+                       selectcolor=PANEL, activebackground=PANEL,
+                       font=FONT_S, borderwidth=0, highlightthickness=0).pack(side="right", padx=2)
+        tk.Radiobutton(ctrl, text="覆盖率(t)", value="map", variable=self._curve_mode,
+                       command=self._redraw_compare, bg=PANEL, fg=DIM,
+                       selectcolor=PANEL, activebackground=PANEL,
+                       font=FONT_S, borderwidth=0, highlightthickness=0).pack(side="right", padx=2)
+
+        self.compare_info = tk.Label(
+            parent, text="点「记为基线(A)」或「一键A/B自动对照」对比差异",
+            bg=PANEL, fg=DIM, font=FONT_S, anchor="w")
+        self.compare_info.pack(side="top", fill="x", padx=12, pady=(0, 4))
+
+        # 指标差异表
+        self.compare_table = tk.Frame(parent, bg="#141821", highlightbackground=LINE,
+                                      highlightthickness=1)
+        self.compare_table.pack(side="top", fill="x", padx=12, pady=(0, 8))
+
+        # 三张可视化画布
+        charts = tk.Frame(parent, bg=PANEL)
+        charts.pack(side="top", fill="both", expand=True, padx=12, pady=(0, 12))
+        charts.columnconfigure(0, weight=1)
+        charts.columnconfigure(1, weight=1)
+        charts.rowconfigure(0, weight=3)
+        charts.rowconfigure(1, weight=2)
+
+        self.canvas_traj = tk.Canvas(charts, bg="#0f1216", highlightbackground=LINE,
+                                     highlightthickness=1, height=210)
+        self.canvas_traj.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
+        self.canvas_curve = tk.Canvas(charts, bg="#0f1216", highlightbackground=LINE,
+                                      highlightthickness=1, height=210)
+        self.canvas_curve.grid(row=0, column=1, sticky="nsew", pady=(0, 6))
+        self.canvas_bars = tk.Canvas(charts, bg="#0f1216", highlightbackground=LINE,
+                                     highlightthickness=1, height=150)
+        self.canvas_bars.grid(row=1, column=0, columnspan=2, sticky="nsew")
+
+        for cv in (self.canvas_traj, self.canvas_curve, self.canvas_bars):
+            cv.bind("<Configure>", lambda e: self._redraw_compare())
+
+    def _switch_right_tab(self, tab):
+        self._right_tab = tab
+        if tab == "log":
+            self.compare_pane.pack_forget()
+            self.log_pane.pack(fill="both", expand=True)
+            self.btn_tab_log.configure(bg=GRIP, fg="white")
+            self.btn_tab_cmp.configure(bg=GREY_BTN, fg=DIM)
+        else:
+            self.log_pane.pack_forget()
+            self.compare_pane.pack(fill="both", expand=True)
+            self.btn_tab_log.configure(bg=GREY_BTN, fg=DIM)
+            self.btn_tab_cmp.configure(bg=GRIP, fg="white")
+            self._redraw_compare()
 
     def _build_status(self):
         bar = tk.Frame(self, bg=BG)
@@ -542,6 +692,7 @@ class SandboxApp(tk.Tk):
             self.on_rviz(silent_if_running=True)
 
     def _start_scenario(self, name):
+        self._stop_telemetry()
         try:
             simcore.do_run(type("A", (), {"scenario": name})())
         except SystemExit as error:
@@ -557,6 +708,8 @@ class SandboxApp(tk.Tk):
         self.pill_state.configure(text="运行中", fg="white", bg=GREEN)
         self.status_left.configure(text="运行中 · %s" % name)
         self.write_faults_snapshot()
+        if self.log_path:
+            self._start_telemetry(os.path.dirname(self.log_path), name)
         if self.auto_rviz.get():
             if self._auto_rviz_after_id is not None:
                 try:
@@ -565,6 +718,47 @@ class SandboxApp(tk.Tk):
                     pass
             self._auto_rviz_after_id = self.after(800, self._maybe_auto_rviz)
         return True
+
+    def _start_telemetry(self, log_dir, scenario):
+        live_path = os.path.join(log_dir, "live_report.json")
+        try:
+            if os.path.exists(live_path):
+                os.remove(live_path)
+        except OSError:
+            pass
+        self._live_report_path = live_path
+        self._live_report_mtime = 0.0
+        self._live_report = None
+        domain = self.state_data.get("domain", 42)
+        port = self.state_data.get("http_port", 8180)
+        env = simcore.child_env(domain, port)
+        bench_py = os.path.join(simcore.SANDBOX_DIR, "bench.py")
+        cmd = [
+            sys.executable, bench_py,
+            "--no-run", "--seconds", "3600", "--warmup", "1",
+            "--scenario", scenario, "--label", "当前运行",
+            "--live-out", live_path,
+        ]
+        try:
+            self._telemetry_proc = subprocess.Popen(
+                cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except Exception:                               # noqa: BLE001
+            self._telemetry_proc = None
+
+    def _stop_telemetry(self):
+        proc = self._telemetry_proc
+        self._telemetry_proc = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:                               # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:                           # noqa: BLE001
+                pass
 
     def on_start(self):
         if self.running:
@@ -583,6 +777,7 @@ class SandboxApp(tk.Tk):
             except tk.TclError:
                 pass
             self._auto_rviz_after_id = None
+        self._stop_telemetry()
 
         def _done(_res, err):
             if err:
@@ -679,9 +874,13 @@ class SandboxApp(tk.Tk):
                 self.status_left.configure(text="重置失败")
                 messagebox.showerror("重置", str(err))
                 return
-            self.status_left.configure(text="已清空编译产物与 data/")
+            self.status_left.configure(text="已清空编译产物、数据与故障配置")
+            self.reload_faults()
+            self._load_saved_compare()
+            self._redraw_compare()
             messagebox.showinfo("重置", "已清空")
 
+        self._stop_telemetry()
         self._run_bg("正在重置沙盒", lambda: simcore.do_reset(type("A", (), {})()), _done)
 
     def on_rviz(self, silent_if_running=False):
@@ -792,6 +991,350 @@ class SandboxApp(tk.Tk):
         else:
             self._append_line("[fault] 已全部关闭")
 
+    def on_clear_faults(self):
+        """一键取消全部故障勾选并恢复默认参数，立即写空 faults.json。"""
+        for _name, (var, args) in self.fault_vars.items():
+            var.set(False)
+            for _k, (str_var, default) in args.items():
+                str_var.set(str(default))
+        self.write_faults_snapshot()
+        self._append_line("[fault] 已清空所有故障并恢复默认参数")
+        self.status_left.configure(text="已清空所有故障")
+
+    def on_rerun_baseline(self):
+        """恢复到未注入故障前的干净初始状态（清故障 + 重启场景）。"""
+        scn = self.state_data.get("last_scenario") or self._selected_scenario_name()
+        if not scn:
+            messagebox.showwarning("无故障重跑", "请先选择一个场景")
+            return
+        self.on_clear_faults()
+        if self.running:
+            self._append_line("[baseline] 正在停止当前场景并以无故障状态重跑：%s" % scn)
+            self.on_stop(on_stopped=lambda s=scn: self._start_scenario(s))
+        else:
+            self._append_line("[baseline] 以无故障状态启动：%s" % scn)
+            self._start_scenario(scn)
+
+    # ------------------------------------------------------------ 对照与图表
+    def _compare_path(self, kind):
+        return os.path.join(simcore.ROOT, "data", "compare_%s.json" % kind)
+
+    def _load_saved_compare(self):
+        for attr, kind in (("_compare_base", "baseline"), ("_compare_fault", "fault")):
+            path = self._compare_path(kind)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    setattr(self, attr, json.load(fh))
+            except Exception:                           # noqa: BLE001
+                setattr(self, attr, None)
+
+    def on_mark_baseline(self):
+        rep = self._live_report
+        if not rep:
+            messagebox.showinfo("基线", "还没有实时采集数据：请先启动场景运行几秒后再记为基线(A)")
+            return
+        snap = json.loads(json.dumps(rep))
+        snap.setdefault("meta", {})["label"] = "基线(A)"
+        bench._write_json_atomic(self._compare_path("baseline"), snap)
+        self._compare_base = snap
+        self._append_line("[compare] 已记录当前运行为基线(A)")
+        self._redraw_compare()
+
+    def on_mark_fault(self):
+        rep = self._live_report
+        if not rep:
+            messagebox.showinfo("故障组", "还没有实时采集数据：请先启动场景运行几秒后再记为故障组(B)")
+            return
+        snap = json.loads(json.dumps(rep))
+        snap.setdefault("meta", {})["label"] = "故障组(B)"
+        bench._write_json_atomic(self._compare_path("fault"), snap)
+        self._compare_fault = snap
+        self._append_line("[compare] 已记录当前运行为故障组(B)")
+        self._redraw_compare()
+
+    def on_clear_compare(self):
+        for kind in ("baseline", "fault"):
+            path = self._compare_path(kind)
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        self._compare_base = None
+        self._compare_fault = None
+        self._redraw_compare()
+
+    def on_run_ab_compare(self):
+        if self.running:
+            messagebox.showwarning("一键A/B对照", "当前场景正在运行，请先点「停止」再启动自动对照")
+            return
+        scn = self._selected_scenario_name()
+        if not scn:
+            messagebox.showwarning("一键A/B对照", "请先选择一个场景")
+            return
+        user_faults = self.write_faults_snapshot()
+        if not user_faults:
+            hint = (
+                "请先在左侧「故障注入」勾选至少一项故障（例如丢帧/加噪/延迟/尖刺），\n"
+                "系统会先跑一轮无故障基线(A)，再跑一轮故障组(B)并自动绘图对照。"
+            )
+            if scn.endswith("_slip.sh"):
+                hint += "\n\n提示：*_slip.sh 场景自带底盘打滑，两轮都会触发内置打滑；如需纯无故障基线，建议改选不含 _slip 的对应场景。"
+            messagebox.showinfo("一键A/B对照", hint)
+            return
+        try:
+            seconds = max(10, int(self._ab_duration.get()))
+        except ValueError:
+            seconds = 35
+        base_out = self._compare_path("baseline")
+        fault_out = self._compare_path("fault")
+        state = simcore.load_state()
+        env = simcore.child_env(state.get("domain", 42), state.get("http_port", 8180))
+        bench_py = os.path.join(simcore.SANDBOX_DIR, "bench.py")
+
+        def _work():
+            try:
+                self._log_async("[A/B] 1/2 正在跑无故障基线(A)：%s（%d s）…" % (scn, seconds))
+                simcore.clear_faults()
+                r1 = subprocess.run(
+                    [sys.executable, bench_py, "--scenario", scn,
+                     "--seconds", str(seconds), "--warmup", "4",
+                     "--label", "无故障基线(A)", "--series-out", base_out],
+                    env=env, capture_output=True, text=True, timeout=seconds + 90)
+                if r1.returncode != 0:
+                    raise RuntimeError("基线(A)运行失败：%s" % (r1.stderr or r1.stdout)[-400:])
+
+                self._log_async("[A/B] 2/2 正在跑故障组(B)：%s（故障=%s，%d s）…"
+                                % (scn, list(user_faults.keys()) or "场景内置打滑", seconds))
+                fpath = os.path.join(simcore.ROOT, "faults.json")
+                with open(fpath + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump(user_faults, fh, ensure_ascii=False, indent=2)
+                os.replace(fpath + ".tmp", fpath)
+                r2 = subprocess.run(
+                    [sys.executable, bench_py, "--scenario", scn,
+                     "--seconds", str(seconds), "--warmup", "4",
+                     "--label", "故障组(B)", "--series-out", fault_out],
+                    env=env, capture_output=True, text=True, timeout=seconds + 90)
+                if r2.returncode != 0:
+                    raise RuntimeError("故障组(B)运行失败：%s" % (r2.stderr or r2.stdout)[-400:])
+            finally:
+                fpath = os.path.join(simcore.ROOT, "faults.json")
+                try:
+                    with open(fpath + ".tmp", "w", encoding="utf-8") as fh:
+                        json.dump(user_faults, fh, ensure_ascii=False, indent=2)
+                    os.replace(fpath + ".tmp", fpath)
+                except OSError:
+                    pass
+
+        def _done(_res, err):
+            if err:
+                self.status_left.configure(text="A/B 对照失败")
+                self._append_line("[A/B] 失败：%s" % err)
+                messagebox.showerror("一键A/B对照", str(err))
+                return
+            self._load_saved_compare()
+            self._switch_right_tab("compare")
+            self.status_left.configure(text="A/B 对照完成（已生成差异表与图表）")
+            self._append_line("[A/B] 对照完成，已切换到「监控与对照」查看差异")
+
+        self._run_bg("正在执行一键A/B自动对照（共约 %d 秒）" % (seconds * 2 + 12), _work, _done)
+
+    def _redraw_compare(self):
+        if not hasattr(self, "compare_table"):
+            return
+        base = self._compare_base
+        fault = self._compare_fault or self._live_report
+        if base and fault:
+            bm = base.get("meta") or {}
+            fm = fault.get("meta") or {}
+            fnames = "+".join(sorted((fm.get("faults") or {}).keys())) or "无/场景内置"
+            self.compare_info.configure(
+                text="对照：%s（%s） vs %s（故障：%s）"
+                % (bm.get("label", "A"), bm.get("scenario", "-"),
+                   fm.get("label", "B"), fnames))
+        elif fault:
+            fm = fault.get("meta") or {}
+            fnames = "+".join(sorted((fm.get("faults") or {}).keys())) or "无"
+            self.compare_info.configure(
+                text="实时监控：%s（故障：%s，已采 %.0f s）｜点「记为基线(A)」或「一键A/B自动对照」对比差异"
+                % (fm.get("scenario", "-"), fnames, float(fm.get("elapsed_s", 0.0))))
+        else:
+            self.compare_info.configure(
+                text="暂无数据：启动场景即可实时监控，或点「一键A/B自动对照」自动生成基线与故障差异")
+
+        for child in self.compare_table.winfo_children():
+            child.destroy()
+        rows = bench.compare_reports(base, fault) if (base or fault) else []
+        headers = ("指标", "无故障基线 (A)", "故障/当前 (B)", "差异 (B - A)")
+        for col, title in enumerate(headers):
+            tk.Label(self.compare_table, text=title, bg="#141821", fg=DIM,
+                     font=("Microsoft YaHei UI", 9, "bold"), anchor="w" if col == 0 else "e",
+                     padx=8, pady=3).grid(row=0, column=col, sticky="ew")
+        self.compare_table.columnconfigure(0, weight=2)
+        for c in (1, 2, 3):
+            self.compare_table.columnconfigure(c, weight=1)
+
+        color_map = {"worse": "#ff7b72", "better": "#7ee787", "same": DIM, "info": DIM}
+        shown_rows = [r for r in rows if r["base"] is not None or r["fault"] is not None][:12]
+        for idx, r in enumerate(shown_rows, start=1):
+            d = r["digits"]
+            fmt = "%%.%df%%s" % d
+            btxt = (fmt % (r["base"], r["unit"])) if r["base"] is not None else "-"
+            ftxt = (fmt % (r["fault"], r["unit"])) if r["fault"] is not None else "-"
+            if r["delta"] is None:
+                dtxt = "-"
+            else:
+                dtxt = ("%%+.%df%%s" % d) % (r["delta"], r["unit"])
+                if r["delta_pct"] is not None:
+                    dtxt += " (%+.0f%%)" % r["delta_pct"]
+            tk.Label(self.compare_table, text=r["label"], bg="#141821", fg=INK,
+                     font=FONT_S, anchor="w", padx=8, pady=1).grid(row=idx, column=0, sticky="ew")
+            tk.Label(self.compare_table, text=btxt, bg="#141821", fg="#7ee787",
+                     font=MONO, anchor="e", padx=8, pady=1).grid(row=idx, column=1, sticky="ew")
+            tk.Label(self.compare_table, text=ftxt, bg="#141821", fg="#f0883e",
+                     font=MONO, anchor="e", padx=8, pady=1).grid(row=idx, column=2, sticky="ew")
+            tk.Label(self.compare_table, text=dtxt, bg="#141821",
+                     fg=color_map.get(r["status"], DIM), font=MONO,
+                     anchor="e", padx=8, pady=1).grid(row=idx, column=3, sticky="ew")
+
+        self._draw_traj_canvas(base, fault)
+        self._draw_curve_canvas(base, fault)
+        self._draw_bars_canvas(rows)
+
+    def _draw_traj_canvas(self, base, fault):
+        cv = self.canvas_traj
+        cv.delete("all")
+        w = max(cv.winfo_width(), 260)
+        h = max(cv.winfo_height(), 180)
+        cv.create_text(10, 10, text="2D 轨迹对比（蓝=真值 绿=基线 橙=故障/当前）",
+                       fill=DIM, font=FONT_S, anchor="nw")
+        pad = 24
+        # 10m x 10m 沙盒房间轮廓（外墙 + 中间带门洞隔断 + 两个障碍块）
+        x0, y0 = world_to_canvas(0.0, 10.0, w, h, pad)
+        x1, y1 = world_to_canvas(10.0, 0.0, w, h, pad)
+        cv.create_rectangle(x0, y0, x1, y1, outline="#3a424d", width=2)
+        for rx0, ry0, rx1, ry1 in (
+                (5.0, 0.1, 5.1, 4.0), (5.0, 5.2, 5.1, 9.9),
+                (2.6, 2.4, 3.4, 3.2), (7.0, 6.0, 7.8, 7.6)):
+            ax, ay = world_to_canvas(rx0, ry1, w, h, pad)
+            bx, by = world_to_canvas(rx1, ry0, w, h, pad)
+            cv.create_rectangle(ax, ay, bx, by, fill="#262c36", outline="#3a424d")
+
+        def _plot_xy(pts, color, width=2, dash=None):
+            if len(pts) < 2:
+                return
+            flat = []
+            for px, py in pts:
+                cx, cy = world_to_canvas(px, py, w, h, pad)
+                flat.extend((cx, cy))
+            kw = {"fill": color, "width": width}
+            if dash:
+                kw["dash"] = dash
+            cv.create_line(*flat, **kw)
+
+        src_truth = (fault or base or {}).get("series") or {}
+        _plot_xy(src_truth.get("truth_xy") or [], "#4b8bff", width=2)
+        if base:
+            _plot_xy((base.get("series") or {}).get("est_xy") or [], "#3fb950", width=2)
+        if fault:
+            _plot_xy((fault.get("series") or {}).get("est_xy") or [], "#f0883e", width=2, dash=(4, 2))
+
+    def _draw_curve_canvas(self, base, fault):
+        cv = self.canvas_curve
+        cv.delete("all")
+        w = max(cv.winfo_width(), 260)
+        h = max(cv.winfo_height(), 180)
+        mode = self._curve_mode.get()
+        title = "定位误差 ATE(t) (m)｜绿=基线 橙=故障/当前 红区=故障开启" if mode == "ate" \
+            else "地图已知覆盖率 Map(t) (%)｜绿=基线 橙=故障/当前 红区=故障开启"
+        cv.create_text(10, 10, text=title, fill=DIM, font=FONT_S, anchor="nw")
+        pad = 30
+        cv.create_line(pad, h - pad, w - pad, h - pad, fill="#3a424d")
+        cv.create_line(pad, pad, pad, h - pad, fill="#3a424d")
+
+        def _extract(rep):
+            if not rep:
+                return []
+            s = rep.get("series") or {}
+            if mode == "ate":
+                return [[p[0], p[1]] for p in (s.get("t_ate") or [])]
+            return [[p[0], p[1]] for p in (s.get("t_map") or [])]
+
+        b_pts = _extract(base)
+        f_pts = _extract(fault)
+        all_pts = b_pts + f_pts
+        if not all_pts:
+            cv.create_text(w / 2, h / 2, text="等待采样数据…", fill=DIM, font=FONT_S)
+            return
+        x_max = max(max(p[0] for p in all_pts), 5.0)
+        y_max = 100.0 if mode == "map" else max(max(p[1] for p in all_pts) * 1.15, 0.1)
+
+        # 故障开启红区
+        spans = ((fault or {}).get("series") or {}).get("fault_spans") or []
+        usable_w = max(w - 2 * pad, 1)
+        for t0, t1, lbl in spans:
+            sx0 = pad + (min(max(t0, 0.0), x_max) / x_max) * usable_w
+            sx1 = pad + (min(max(t1, 0.0), x_max) / x_max) * usable_w
+            cv.create_rectangle(sx0, pad, max(sx1, sx0 + 2), h - pad,
+                                fill="#3b1d22", outline="")
+            if lbl:
+                cv.create_text(sx0 + 3, pad + 14, text=lbl, fill="#ff7b72",
+                               font=FONT_S, anchor="nw")
+
+        for pts, color in ((b_pts, "#3fb950"), (f_pts, "#f0883e")):
+            mapped = series_to_canvas(pts, w, h, pad, x_max, y_max)
+            if len(mapped) >= 2:
+                flat = [coord for xy in mapped for coord in xy]
+                cv.create_line(*flat, fill=color, width=2)
+        cv.create_text(pad + 4, pad + 2, text="%.2f" % y_max, fill=DIM, font=MONO, anchor="nw")
+        cv.create_text(w - pad, h - pad + 4, text="%.0fs" % x_max, fill=DIM, font=MONO, anchor="ne")
+
+    def _draw_bars_canvas(self, rows):
+        cv = self.canvas_bars
+        cv.delete("all")
+        w = max(cv.winfo_width(), 520)
+        h = max(cv.winfo_height(), 130)
+        cv.create_text(10, 8, text="核心指标柱状对照（绿=无故障基线 A ｜ 橙=故障/当前 B）",
+                       fill=DIM, font=FONT_S, anchor="nw")
+        wanted = ("ate_rmse_m", "ate_max_m", "slip_s", "map_known", "map_isolated")
+        by_key = {r["key"]: r for r in rows}
+        items = [by_key[k] for k in wanted if k in by_key]
+        if not items:
+            return
+        pad_x, pad_top, pad_bot = 26, 30, 26
+        slot_w = max((w - 2 * pad_x) / float(len(items)), 60.0)
+        bar_h_max = max(h - pad_top - pad_bot, 20.0)
+        short_names = {
+            "ate_rmse_m": "ATE RMSE",
+            "ate_max_m": "ATE Max",
+            "slip_s": "异常时长(s)",
+            "map_known": "覆盖率(%)",
+            "map_isolated": "孤立噪点(%)",
+        }
+        for i, r in enumerate(items):
+            cx = pad_x + i * slot_w + slot_w * 0.5
+            bv = r["base"] if r["base"] is not None else 0.0
+            fv = r["fault"] if r["fault"] is not None else 0.0
+            vmax = max(abs(bv), abs(fv), 1e-6)
+            bw = min(slot_w * 0.28, 34.0)
+            y_base = h - pad_bot
+            bh = (abs(bv) / vmax) * bar_h_max
+            fh = (abs(fv) / vmax) * bar_h_max
+            cv.create_rectangle(cx - bw - 3, y_base - bh, cx - 3, y_base,
+                                fill="#2ea043", outline="")
+            cv.create_rectangle(cx + 3, y_base - fh, cx + bw + 3, y_base,
+                                fill="#f0883e", outline="")
+            d = r["digits"]
+            fmt = "%%.%df" % d
+            if r["base"] is not None:
+                cv.create_text(cx - bw * 0.5 - 3, y_base - bh - 3, text=fmt % bv,
+                               fill="#7ee787", font=MONO, anchor="s")
+            if r["fault"] is not None:
+                cv.create_text(cx + bw * 0.5 + 3, y_base - fh - 3, text=fmt % fv,
+                               fill="#f0883e", font=MONO, anchor="s")
+            cv.create_text(cx, y_base + 5, text=short_names.get(r["key"], r["key"]),
+                           fill=DIM, font=FONT_S, anchor="n")
+
     def on_open_terminal(self):
         state = simcore.load_state()
         self.state_data = state
@@ -872,9 +1415,11 @@ class SandboxApp(tk.Tk):
             if ans is None:
                 return
             if ans:
+                self._stop_telemetry()
                 self._stop_rviz()
                 self.on_stop(on_stopped=self.destroy)
                 return
+        self._stop_telemetry()
         self.destroy()
 
     # ------------------------------------------------------------ 轮询
@@ -904,8 +1449,21 @@ class SandboxApp(tk.Tk):
         pid = simcore.read_pid()
         if self.running and not simcore.alive(pid):
             self.running = False
+            self._stop_telemetry()
             self.pill_state.configure(text="已退出", fg="white", bg=RED)
             self.status_left.configure(text="场景已退出（看日志尾部）")
+        if self._live_report_path and time.monotonic() - self._live_poll_at >= 1.5:
+            self._live_poll_at = time.monotonic()
+            try:
+                mtime = os.path.getmtime(self._live_report_path)
+                if mtime != self._live_report_mtime:
+                    self._live_report_mtime = mtime
+                    with open(self._live_report_path, encoding="utf-8") as fh:
+                        self._live_report = json.load(fh)
+                    if self._right_tab == "compare":
+                        self._redraw_compare()
+            except Exception:                           # noqa: BLE001
+                pass
         self.after(400, self._poll)
 
     def _watch_files(self):

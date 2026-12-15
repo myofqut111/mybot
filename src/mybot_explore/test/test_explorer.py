@@ -501,3 +501,26 @@ class SlipPauseAndResizeTest(BaseCase):
         self.assertEqual((e.visited.width, e.visited.height), (100, 100))
         gx, gy = bigger.world_to_cell(0.3, 1.5)
         self.assertTrue(e.visited.is_visited(gx, gy))
+
+
+class TestFindCandidates(BaseCase):
+    def test_filters_visited_and_blacklist_and_stays_in_grid(self):
+        e = self.make(blacklist_radius_m=0.4)
+        pose = (0.3, 1.5)
+        e.start(pose, now=0.0)
+        e.step(self.grid, pose, now=0.1)
+        cands = e.find_candidates(self.grid, pose=pose)
+        self.assertTrue(cands)
+        for c in cands:
+            self.assertTrue(self.grid.contains(c['gx'], c['gy']))
+
+        c0 = cands[0]
+        e.visited.mark_circle(c0['x'], c0['y'], 0.4, self.grid)
+        e.blacklist.append((c0['x'], c0['y']))
+        cands_after = e.find_candidates(self.grid, pose=pose)
+        for c in cands_after:
+            self.assertTrue(self.grid.contains(c['gx'], c['gy']))
+            self.assertGreater(
+                ((c['x'] - c0['x']) ** 2 + (c['y'] - c0['y']) ** 2) ** 0.5,
+                0.39,
+            )

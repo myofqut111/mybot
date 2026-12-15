@@ -280,15 +280,18 @@ class MockRobot(Node):
         goal_cell = mock_world.world_to_cell(
             target[0], target[1], self._resolution,
             self._meta['origin_x'], self._meta['origin_y'])
-        cells = mock_world.astar(self._plan_blocked, self._w, self._h,
-                                 start_cell, goal_cell)
+        cells, nav_grid = mock_world.plan_path(
+            self._plan_blocked, self._blocked, self._w, self._h,
+            start_cell, goal_cell)
         if not cells:
             self.get_logger().warning(
-                'mock nav: 目标不可达（在障碍里或被围住），拒绝执行')
+                'mock nav: 目标不可达（start=(%.2f,%.2f)->goal=(%.2f,%.2f) '
+                '在障碍里或被围住），拒绝执行'
+                % (start[0], start[1], target[0], target[1]))
             goal_handle.abort()
             return action.Result()
 
-        cells = mock_world.simplify_path(cells, self._plan_blocked,
+        cells = mock_world.simplify_path(cells, nav_grid,
                                          self._w, self._h)
         points = mock_world.cells_to_points(
             cells, self._resolution,
@@ -343,7 +346,11 @@ class MockRobot(Node):
                 self._path = []
                 if self._nav_state == 'running':
                     self._nav_state = 'idle'
-            self._publish_plan([])
+            if rclpy.ok():
+                try:
+                    self._publish_plan([])
+                except Exception:                       # noqa: BLE001
+                    pass
 
     # ------------------------------------------------------------ 发布
     def _publish_static_tf(self):

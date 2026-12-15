@@ -378,8 +378,9 @@ python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
+  -r __node:=explore_node \\
   "${PARAM_ARGS[@]}" \\
-  -p drive:=true -p autostart:=true \\
+  -p drive:=true -p autostart:=true -p look_around:=false \\
   -p max_duration_s:=120.0 -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
     "scenarios/sim_explore_slip.sh": """#!/usr/bin/env bash
@@ -414,8 +415,9 @@ python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
+  -r __node:=explore_node \\
   "${PARAM_ARGS[@]}" \\
-  -p drive:=true -p autostart:=true -p slip_enabled:=true \\
+  -p drive:=true -p autostart:=true -p look_around:=false -p slip_enabled:=true \\
   -p max_duration_s:=90.0 -p slip_scan_change_ratio:=0.15 \\
   -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
@@ -690,11 +692,58 @@ def _ancestor_pids():
     return ancestors
 
 
+_SHELL_NAMES = ("bash", "sh", "zsh", "dash", "fish")
+_LEGACY_NODE_TOKENS = (
+    "fishbot_full_ws/install/",
+    "mybot_sim/ws/install/",
+    "mock_robot",
+    "fault_bridge.py",
+    "explore_node",
+    "slip_node",
+    "slip_executor",
+    "cmd_mux",
+    "slam_toolbox",
+    "robot_state_publisher",
+    "nav2_",
+)
+
+
+def _is_legacy_ros_cmdline(argv):
+    """识别同一沙盒 domain 下未带 MYBOT_SIM=1 的遗留 ROS 节点，绝不误杀终端、GUI 或只读诊断命令。"""
+    args = [str(a) for a in (argv or []) if a]
+    if not args:
+        return False
+    exe = os.path.basename(args[0])
+    if exe in _SHELL_NAMES or exe == "rviz2":
+        return False
+    joined = " ".join(args)
+    if any(skip in joined for skip in ("sim_gui.py", "simcore.py", "bench.py", "rviz2")):
+        return False
+    # ros2 CLI：只清理会主动跑节点/发控制的 run/launch/topic pub，绝不误杀 echo/list/info 等只读命令
+    ros2_idx = None
+    for idx, part in enumerate(args):
+        if os.path.basename(part) == "ros2":
+            ros2_idx = idx
+            break
+    if ros2_idx is not None:
+        sub = args[ros2_idx + 1:]
+        if not sub:
+            return False
+        if sub[0] in ("run", "launch"):
+            return True
+        if len(sub) >= 2 and sub[0] == "topic" and sub[1] == "pub":
+            return True
+        return False
+    return any(tok in joined for tok in _LEGACY_NODE_TOKENS)
+
+
 def find_domain_pids(domain):
-    """只扫描带 MYBOT_SIM=1 且 ROS_DOMAIN_ID=<domain> 的沙盒进程，绝不碰真机 domain 0。"""
+    """扫描带 MYBOT_SIM=1（或遗留 ROS 节点）且 ROS_DOMAIN_ID=<domain> 的沙盒进程；绝不碰 domain 0。"""
+    target_domain = str(domain).strip()
+    if not target_domain or target_domain == "0":
+        return []
     if not os.path.isdir("/proc"):
         return []
-    target_domain = str(domain)
     skip = _ancestor_pids()
     found = []
     for entry in os.listdir("/proc"):
@@ -717,7 +766,18 @@ def find_domain_pids(domain):
             k, v = item.split(b"=", 1)
             if k in (b"ROS_DOMAIN_ID", b"MYBOT_SIM", b"MYBOT_SIM_ROOT"):
                 env_map[k.decode("ascii", "ignore")] = v.decode("utf-8", "ignore")
-        if env_map.get("MYBOT_SIM") == "1" and env_map.get("ROS_DOMAIN_ID") == target_domain:
+        if env_map.get("ROS_DOMAIN_ID") != target_domain:
+            continue
+        if env_map.get("MYBOT_SIM") == "1":
+            found.append(pid)
+            continue
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                cmd_raw = fh.read()
+            argv = [part.decode("utf-8", "ignore") for part in cmd_raw.split(b"\x00") if part]
+        except OSError:
+            continue
+        if _is_legacy_ros_cmdline(argv):
             found.append(pid)
     return sorted(found)
 
@@ -997,6 +1057,17 @@ def do_refresh_templates(args):
     print("已更新 %d 个内置模板：%s" % (len(written), ", ".join(written)))
 
 
+def clear_faults():
+    """清空 faults.json（写入 {}），确保切回无故障状态。"""
+    ensure_dirs()
+    path = os.path.join(ROOT, "faults.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({}, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return path
+
+
 def do_reset(args):
     do_stop(args)
     ws_dir = _ws_dir()
@@ -1004,7 +1075,8 @@ def do_reset(args):
         shutil.rmtree(os.path.join(ws_dir, name), ignore_errors=True)
     shutil.rmtree(os.path.join(ROOT, "data"), ignore_errors=True)
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
-    print("已清空编译产物与数据（源码与场景保留）")
+    clear_faults()
+    print("已清空编译产物、数据与故障配置（源码与场景保留）")
 
 
 def do_list(args):

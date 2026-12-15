@@ -225,6 +225,42 @@ class SimcoreTest(SandboxTempMixin, unittest.TestCase):
         with self.assertRaises(SystemExit):
             simcore.do_run(types.SimpleNamespace(scenario="../evil.sh"))
 
+    def test_explore_templates_remap_node_and_disable_look_around(self):
+        for name in ("scenarios/sim_explore.sh", "scenarios/sim_explore_slip.sh"):
+            tpl = simcore.TEMPLATES[name]
+            self.assertIn("-r __node:=explore_node", tpl)
+            self.assertIn("look_around:=false", tpl)
+
+    def test_clear_faults_and_domain_zero_guard(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        simcore.write_templates()
+        faults_file = os.path.join(root, "faults.json")
+        with open(faults_file, "w", encoding="utf-8") as fh:
+            json.dump({"drop": {"rate": 0.5}}, fh)
+        simcore.clear_faults()
+        with open(faults_file, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {})
+
+        # 绝不触碰真实车默认域 0 或空域
+        self.assertEqual(simcore.find_domain_pids(0), [])
+        self.assertEqual(simcore.find_domain_pids("0"), [])
+        self.assertEqual(simcore.find_domain_pids(""), [])
+
+        # _is_legacy_ros_cmdline 精确识别遗留 ROS 节点，不误杀 shell/GUI/只读诊断/普通脚本
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["bash", "-c", "sleep 1"]))
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["python3", "/home/my/sim_gui.py"]))
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["vim", "notes.txt"]))
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["python3", "my_node.py"]))
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["ros2", "topic", "echo", "/scan"]))
+        self.assertFalse(simcore._is_legacy_ros_cmdline(["rviz2", "-d", "sandbox.rviz"]))
+        self.assertTrue(simcore._is_legacy_ros_cmdline(
+            ["python3", "/opt/ros/humble/bin/ros2", "run", "fishbot_explore", "explore_node"]))
+        self.assertTrue(simcore._is_legacy_ros_cmdline(
+            ["python3", "/opt/ros/humble/bin/ros2", "topic", "pub", "-r", "20", "/cmd_vel_nav"]))
+        self.assertTrue(simcore._is_legacy_ros_cmdline(
+            ["/home/my/fishbot_full_ws/install/fishbot_slip/lib/fishbot_slip/slip_executor"]))
+
 
 class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
     def _load_template_module(self, root, rel):
@@ -283,6 +319,13 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
         self.assertIn("/scan_raw", msg)
         self.assertNotIn("_raw_raw", msg)
 
+    def test_format_fault_stats_json(self):
+        parsed = fault_bridge.format_fault_stats(
+            {"drop": {"rate": 0.3}}, {"/scan": [10, 7, 3]}, ts=12.5)
+        self.assertEqual(parsed["ts"], 12.5)
+        self.assertEqual(parsed["active"], {"drop": {"rate": 0.3}})
+        self.assertEqual(parsed["counts"]["/scan"], {"recv": 10, "sent": 7, "dropped": 3})
+
 
 class BenchTest(unittest.TestCase):
     def test_sim_root_env_and_est_priority(self):
@@ -320,6 +363,72 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(row["slip_events"], "1")
         self.assertEqual(row["slip_s"], "7.5")
 
+    def test_extract_fault_spans_and_compare_reports(self):
+        spans = bench.extract_fault_spans([
+            (0.0, []), (2.0, ["drop"]), (5.0, ["drop"]), (6.0, []), (8.0, ["noise", "drop"]),
+        ], t0=0.0, end_ts=10.0)
+        self.assertEqual(spans, [[2.0, 6.0, "drop"], [8.0, 10.0, "drop+noise"]])
+
+        def _fake_map(known_cells, total=100):
+            info = types.SimpleNamespace(
+                resolution=0.05, width=10,
+                origin=types.SimpleNamespace(position=types.SimpleNamespace(x=0.0, y=0.0)),
+            )
+            data = [0] * known_cells + [-1] * (total - known_cells)
+            return types.SimpleNamespace(info=info, data=data)
+
+        base = bench.build_report(
+            "sim_explore.sh", 30, "odom_guarded",
+            {
+                "truth": [(0.0, 0.0, 0.0), (15.0, 2.0, 0.0), (30.0, 4.0, 0.0)],
+                "est": [(0.0, 0.0, 0.0), (15.0, 2.02, 0.0), (30.0, 4.02, 0.0)],
+                "cmd": [(0.0, 0.2, 0.0), (15.0, 0.2, 0.0)],
+                "states": [(0.0, "normal")],
+            },
+            _fake_map(80),
+            label="baseline",
+            fault_events=[(0.0, [], 100, 100, 0)],
+            map_timeline=[(0.0, 0.1, 0.0), (15.0, 0.5, 0.0), (30.0, 0.8, 0.0)],
+            end_ts=30.0,
+        )
+        fault = bench.build_report(
+            "sim_explore.sh", 30, "odom_guarded",
+            {
+                "truth": [(0.0, 0.0, 0.0), (15.0, 1.0, 0.0), (30.0, 2.0, 0.0)],
+                "est": [(0.0, 0.0, 0.0), (15.0, 1.5, 0.0), (30.0, 2.8, 0.0)],
+                "cmd": [(0.0, 0.2, 0.0), (15.0, 0.2, 0.0)],
+                "states": [(0.0, "normal"), (5.0, "S2"), (15.0, "normal")],
+            },
+            _fake_map(45),
+            label="fault",
+            fault_events=[(0.0, [], 10, 10, 0), (4.0, ["drop"], 50, 30, 20), (20.0, [], 100, 70, 30)],
+            map_timeline=[(0.0, 0.1, 0.0), (15.0, 0.3, 0.0), (30.0, 0.45, 0.0)],
+            end_ts=30.0,
+        )
+        self.assertEqual(fault["series"]["fault_spans"], [[4.0, 20.0, "drop"]])
+        diff = bench.compare_reports(base, fault)
+        by_key = {m["key"]: m for m in diff}
+        self.assertEqual(by_key["ate_rmse_m"]["status"], "worse")
+        self.assertEqual(by_key["map_known"]["status"], "worse")
+        self.assertEqual(by_key["slip_events"]["status"], "worse")
+        self.assertEqual(by_key["scan_dropped"]["status"], "worse")
+        md = bench.format_compare_markdown(diff, base, fault)
+        self.assertIn("baseline", md)
+        self.assertIn("fault", md)
+        self.assertIn("ATE", md)
+
+        # _map_ratios 对含孤立障碍与连续障碍的地图能区分孤立率
+        info = types.SimpleNamespace(
+            resolution=0.05, width=10,
+            origin=types.SimpleNamespace(position=types.SimpleNamespace(x=0.0, y=0.0)),
+        )
+        grid_iso = [0] * 100
+        grid_iso[11] = 100  # 孤立噪点
+        grid_iso[55] = 100  # 孤立噪点
+        k_ratio, iso_ratio = bench._map_ratios(types.SimpleNamespace(info=info, data=grid_iso))
+        self.assertAlmostEqual(k_ratio, 1.0)
+        self.assertGreater(iso_ratio, 0.5)
+
 
 class SimGuiStaticTest(unittest.TestCase):
     def test_sources_and_log_classification(self):
@@ -343,6 +452,18 @@ class SimGuiStaticTest(unittest.TestCase):
         self.assertIn("auto_rviz", gui_src)
         self.assertIn("_rviz_proc", gui_src)
         self.assertIn("_watch_rviz_stderr", gui_src)
+        for token in ("on_clear_faults", "on_rerun_baseline", "_telemetry_proc", "on_run_ab_compare"):
+            self.assertIn(token, gui_src)
+
+    def test_gui_canvas_projection_helpers(self):
+        cx, cy = sim_gui.world_to_canvas(5.0, 5.0, 200, 200, pad=10, x_range=(0.0, 10.0), y_range=(0.0, 10.0))
+        self.assertAlmostEqual(cx, 100.0, places=3)
+        self.assertAlmostEqual(cy, 100.0, places=3)
+        pts = sim_gui.series_to_canvas([(0.0, 0.0), (10.0, 1.0)], 220, 120, pad=10, x_max=10.0, y_max=1.0)
+        self.assertEqual(len(pts), 2)
+        self.assertAlmostEqual(pts[0][0], 10.0, places=3)
+        self.assertAlmostEqual(pts[1][0], 210.0, places=3)
+        self.assertGreater(pts[0][1], pts[1][1])
 
     def test_all_sandbox_py_files_compile(self):
         files = sorted(glob.glob(os.path.join(SANDBOX_DIR, "*.py")))

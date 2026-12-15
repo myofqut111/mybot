@@ -9,9 +9,9 @@
 | 文件 | 作用 |
 |---|---|
 | `simcore.py` | 引擎：`init` / `run` / `stop` / `rviz` / `cleanup` / `build` / `sync-src` / `refresh-templates` / `reset` / `list` / `status` |
-| `sim_gui.py` | tkinter 图形界面（启动、重建、同步源码、清理、参数、故障注入、日志过滤） |
-| `fault_bridge.py` | 故障注入桥：把 `<topic>_raw` 改写成正式话题再发出去（支持脚本热重载） |
-| `bench.py` | 跑一个场景并输出定量指标（ATE、打滑事件、地图质量等） |
+| `sim_gui.py` | tkinter 图形界面（启动、重建、同步源码、清理、参数、故障注入、清空故障/无故障重跑、实时日志与「监控与对照」图表/一键A/B自动对照） |
+| `fault_bridge.py` | 故障注入桥：把 `<topic>_raw` 改写成正式话题再发出去（支持脚本热重载，并 2 Hz 发布 `/sim/fault_stats`） |
+| `bench.py` | 跑一个场景并输出定量指标、时间序列 JSON、实时遥测快照以及 A/B 对照报告（ATE、覆盖率、打滑事件、地图质量等） |
 | `test_sandbox.py` | 沙盒纯逻辑与模板回归单测（无需 ROS，Windows/Linux 均可跑） |
 
 ## 常用命令（在虚拟机里，先 source）
@@ -30,6 +30,8 @@ python3 simcore.py build fishbot_explore     # 编译沙盒 ws（不用 --symlin
 python3 simcore.py sync-src                  # 备份并从 ~/fishbot_full_ws/src 同步源码
 python3 simcore.py refresh-templates         # 覆盖更新内置场景与故障模板
 python3 bench.py --scenario sim_mapping_slip.sh --seconds 90 --warmup 6 --csv /tmp/bench.csv
+python3 bench.py --scenario sim_explore.sh --seconds 35 --label baseline --series-out /tmp/base.json
+python3 bench.py --compare /tmp/base.json /tmp/fault.json   # 输出 A/B 差异 Markdown 表
 python3 bench.py --selftest                  # 指标算法自检
 python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 ```
@@ -69,6 +71,16 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 - `spike.py`：按概率把单束激光或速度/位置打到离谱值 `spike`。
 - `delay.py`：延迟 `delay_s` 秒后再放行（有界队列防爆内存）。
 
+## 故障复位与 A/B 对照（GUI）
+
+- **清空故障**：故障注入区右上角点「清空故障」，立即把 `faults.json` 清为空 `{}`，`fault_bridge` 热重载停止注入。
+- **无故障重跑**：点「无故障重跑」，一键执行「停场景 → 清空故障 → 清理当前沙盒 domain 残留 → 重新启动当前场景」，方便回到干净基线。
+- **恢复默认**：`simcore.py reset` / GUI「恢复默认」现在也会同步清空 `faults.json`。
+- **监控与对照页签**：右侧面板可在「实时日志」与「监控与对照」之间切换：
+  - 场景运行时自动在后台挂接 `bench.py --no-run --live-out <log_dir>/live_report.json` 实时采集真值轨迹、估计轨迹、ATE 曲线、地图覆盖率、打滑状态与 `/sim/fault_stats` 故障时段。
+  - 可手工点「记为基线(A)」「记为故障组(B)」保存当前运行快照，或选好时长（30/35/45/60 s）后点「一键A/B自动对照」（先清空故障跑基线 A，再恢复用户勾选的故障跑故障组 B，结束后自动恢复用户故障配置）。
+  - 下方同时展示 **A/B 指标差异表**（按好转/恶化/持平着色）与 3 张原生 `tk.Canvas` 图表：**2D 轨迹对比图（10×10 m）**、**ATE(t) / 覆盖率(t) 时间曲线（含红色故障阴影区间）**、**核心指标分组柱状图**。
+
 ## bench.py 输出的列
 
 `scenario | seconds | est | ate_rmse_m | ate_max_m | slip_events | slip_s | min_clearance_m | jerk_rms | map_known | map_isolated`
@@ -78,6 +90,7 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 - `slip_events` / `slip_s`：`/slip/state` 里进入非 normal/非 S0 的次数与累计时长（含窗口末尾未恢复的尾段时长）
 - `min_clearance_m`：轨迹离已知障碍的最近距离
 - `map_known` / `map_isolated`：`/map` 的已知栅格率与孤立障碍率
+- 扩展参数：`--series-out <json>`（写出完整指标+时间序列报告）、`--live-out <json>`（实时滚动刷新快照，配合 `--no-run` 供 GUI 消费）、`--label <name>`、`--compare <base.json> <fault.json>`（离线输出 A/B 差异对照表）。
 
 ## 在 RViz 里看车
 
@@ -100,4 +113,4 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 
 - 沙盒有自己的 `ROS_DOMAIN_ID` 和 `~/mybot_sim/ws`，`rm -rf ~/mybot_sim` 即重置。
 - 场景脚本先 source `~/fishbot_full_ws/install/setup.bash`，再叠加 `$MYBOT_SIM_ROOT/ws/install/local_setup.bash`（如有沙盒本地编译产物会优先覆盖生效）。
-- 停止场景请用 `simcore.py stop`（或 GUI「停止」/「清理」）；只清理带 `MYBOT_SIM=1` 且同 `ROS_DOMAIN_ID` 的进程，不会误伤真机栈。
+- 停止场景请用 `simcore.py stop`（或 GUI「停止」/「清理」）；会清理本沙盒非 0 domain 下带 `MYBOT_SIM=1` 的进程以及同 domain 遗留 ROS 节点（不误杀 shell/GUI，且显式跳过 domain 0，绝不触碰真机栈）。

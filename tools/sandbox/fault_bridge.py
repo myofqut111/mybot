@@ -24,9 +24,11 @@ import time
 try:
     import rclpy
     from rclpy.node import Node
+    from std_msgs.msg import String
 except ImportError:
     rclpy = None
     Node = object
+    String = None
 
 TYPE_TABLE = {
     "scan": ("sensor_msgs.msg", "LaserScan"),
@@ -49,6 +51,23 @@ def type_key(key):
 
 def format_missing_raw_warning(topic):
     return "没有收到 %s：场景里要把发布者 remap 到 _raw 才有数据" % topic
+
+
+def format_fault_stats(active, counts, ts=None):
+    """格式化故障桥实时统计（纯函数，便于单测）。"""
+    out_counts = {}
+    for key, vals in (counts or {}).items():
+        if len(vals) >= 3:
+            out_counts[str(key)] = {
+                "recv": int(vals[0]),
+                "sent": int(vals[1]),
+                "dropped": int(vals[2]),
+            }
+    return {
+        "ts": round(float(time.time() if ts is None else ts), 3),
+        "active": {str(k): dict(v or {}) for k, v in (active or {}).items()},
+        "counts": out_counts,
+    }
 
 
 def load_fault_modules(directory):
@@ -129,10 +148,12 @@ class FaultBridge(Node):
         self._warned = set()
         self._err_warn_at = {}      # fault_name -> last warn ts
         self._counts = {}           # topic_key -> [recv, sent, dropped]
+        self._stats_pub = self.create_publisher(String, "/sim/fault_stats", 10) if String is not None else None
 
         self._reload(force=True)
         self.create_timer(0.05, self._flush)
         self.create_timer(1.0, self._watch)
+        self.create_timer(0.5, self._publish_stats)
         self.create_timer(self._guard_s, self._guard)
         for name, error in self._errors.items():
             self.get_logger().warn("故障脚本 %s 载入失败：%s" % (name, error))
@@ -292,6 +313,16 @@ class FaultBridge(Node):
                 self.get_logger().warn(format_missing_raw_warning(raw_topic))
         for key, (recv, sent, dropped) in self._counts.items():
             self.get_logger().debug("%s 收 %d 发 %d 丢 %d" % (key, recv, sent, dropped))
+
+    def _publish_stats(self):
+        if self._stats_pub is None or String is None:
+            return
+        msg = String()
+        msg.data = json.dumps(
+            format_fault_stats(self._active, self._counts),
+            ensure_ascii=False,
+        )
+        self._stats_pub.publish(msg)
 
 
 def main():

@@ -293,6 +293,38 @@ class Explorer(object):
     # 选点
     # ------------------------------------------------------------------
 
+    def find_candidates(self, grid, pose=None):
+        """按与规划完全一致的规则筛选前沿（含封缝、可达性、离墙余量、已走过与黑名单）。"""
+        if grid is None:
+            return []
+        robot_xy = (float(pose[0]), float(pose[1])) if pose is not None else self.pose
+        grid_for_plan = grid
+        if self.params.get('seal_gaps') and self.params.get('seal_radius_m', 0) > 0:
+            grid_for_plan = frontier_mod.seal_gaps(
+                grid, self.params['seal_radius_m'],
+                self.params['occupied_thresh'])
+
+        candidates = frontier_mod.find_frontiers(
+            grid_for_plan,
+            robot_xy=robot_xy,
+            min_size=self.params['min_size'],
+            occupied_thresh=self.params['occupied_thresh'],
+            unknown_radius_m=self.params['unknown_radius_m'],
+            max_candidates=self.params['max_candidates'],
+            w_distance=self.params['w_distance'],
+            w_gain=self.params['w_gain'],
+            visited=self.visited,
+            blacklist=self.blacklist,
+            blacklist_radius_m=self.params['blacklist_radius_m'],
+            min_goal_distance_m=self.params['min_goal_distance_m'],
+            max_goal_distance_m=self.params['max_goal_distance_m'],
+            min_separation_m=self.params['min_separation_m'],
+            goal_clearance_m=self.params['goal_clearance_m'],
+            reach_clearance_m=self.params['traversable_clearance_m'],
+            reach_search_m=self.params['reach_search_m'],
+        )
+        return [c for c in candidates if grid.contains(c['gx'], c['gy'])]
+
     def _select(self, grid, now):
         if now - self.started_at > self.params['max_duration_s']:
             return self._begin_return_home('timeout')
@@ -314,31 +346,7 @@ class Explorer(object):
         if grid is None:
             return None
 
-        grid_for_plan = grid
-        if self.params.get('seal_gaps') and self.params.get('seal_radius_m', 0) > 0:
-            grid_for_plan = frontier_mod.seal_gaps(
-                grid, self.params['seal_radius_m'],
-                self.params['occupied_thresh'])
-
-        candidates = frontier_mod.find_frontiers(
-            grid_for_plan,
-            robot_xy=self.pose,
-            min_size=self.params['min_size'],
-            occupied_thresh=self.params['occupied_thresh'],
-            unknown_radius_m=self.params['unknown_radius_m'],
-            max_candidates=self.params['max_candidates'],
-            w_distance=self.params['w_distance'],
-            w_gain=self.params['w_gain'],
-            visited=self.visited,
-            blacklist=self.blacklist,
-            blacklist_radius_m=self.params['blacklist_radius_m'],
-            min_goal_distance_m=self.params['min_goal_distance_m'],
-            max_goal_distance_m=self.params['max_goal_distance_m'],
-            min_separation_m=self.params['min_separation_m'],
-            goal_clearance_m=self.params['goal_clearance_m'],
-            reach_clearance_m=self.params['traversable_clearance_m'],
-            reach_search_m=self.params['reach_search_m'],
-        )
+        candidates = self.find_candidates(grid, self.pose)
         if not candidates:
             # 没有候选不代表建完了：车刚走过一片区域时，地图要一两秒才更新，
             # 前沿会"消失一下又冒出来"。所以观察一个宽限期，期间未知格子

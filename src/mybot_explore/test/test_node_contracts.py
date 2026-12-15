@@ -225,3 +225,15 @@ class SpinAndLifecycleContractTest(unittest.TestCase):
         self.assertIn("self._nav_epoch += 1", start_body)
         self.assertIn("self._cancel_pending_goal = bool(self._pending_goal)", start_body)
 
+
+class MarkerFilterContractTest(unittest.TestCase):
+    """RViz 前沿标记必须与真实选点口径一致，且探索完成后清空。"""
+
+    def test_publish_markers_uses_find_candidates_and_clears_when_finished(self):
+        src = _read()
+        body = src.split("def _publish_markers(", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._explorer.finished()", body)
+        self.assertIn("self._explorer.find_candidates(", body)
+        self.assertIn("grid.contains(", body)
+
+

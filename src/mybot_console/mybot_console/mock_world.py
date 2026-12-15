@@ -324,6 +324,41 @@ def astar(blocked, width, height, start, goal):
     return None
 
 
+def nearest_unblocked(blocked, width, height, cell, max_r=5):
+    """若格子落在膨胀边界里，找附近 max_r 格内最近的无障碍格；找不到返回 None。"""
+    cx, cy = int(cell[0]), int(cell[1])
+    if 0 <= cx < width and 0 <= cy < height and not blocked[cy * width + cx]:
+        return (cx, cy)
+    best = None
+    best_d2 = None
+    for dy in range(-max_r, max_r + 1):
+        for dx in range(-max_r, max_r + 1):
+            d2 = dx * dx + dy * dy
+            if d2 > max_r * max_r:
+                continue
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < width and 0 <= ny < height and not blocked[ny * width + nx]:
+                if best_d2 is None or d2 < best_d2:
+                    best = (nx, ny)
+                    best_d2 = d2
+    return best
+
+
+def plan_path(plan_blocked, collision_blocked, width, height, start_cell, goal_cell):
+    """优先用安全余量栅格规划；若起终点紧贴墙边，则退回按真实车体半径规划。"""
+    s1 = nearest_unblocked(plan_blocked, width, height, start_cell, max_r=4)
+    if s1 is not None:
+        cells = astar(plan_blocked, width, height, s1, goal_cell)
+        if cells:
+            return cells, plan_blocked
+    s2 = nearest_unblocked(collision_blocked, width, height, start_cell, max_r=3)
+    if s2 is not None:
+        cells = astar(collision_blocked, width, height, s2, goal_cell)
+        if cells:
+            return cells, collision_blocked
+    return None, plan_blocked
+
+
 def simplify_path(path, blocked, width, height):
     """贪婪拉直：能直达就跳过中间点，省得车走成锯齿。"""
     if not path:
