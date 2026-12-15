@@ -247,6 +247,7 @@ BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tool
 MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
 ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
+ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
   -p drive:=true -p autostart:=true -p map_yaml:="$MAP" \\
@@ -270,6 +271,7 @@ BRIDGE="$(python3 -c 'import os;print(os.path.expanduser("~/fishbot_full_ws/tool
 MAP="$(python3 -c 'import os;print(os.path.expanduser("~/maps/mock_partial.yaml"))')"
 ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
+ros2 launch fishbot_bringup urdf2tf.launch.py &
 sleep 2
 exec ros2 run fishbot_explore explore_node --ros-args \\
   -p drive:=true -p autostart:=true -p map_yaml:="$MAP" \\

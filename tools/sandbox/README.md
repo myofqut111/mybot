@@ -65,7 +65,22 @@ python3 -c "import simcore; simcore.write_templates()"
 - `ate_rmse_m` / `ate_max_m`：相对 `/sim/ground_truth` 的绝对轨迹误差
 - `slip_events` / `slip_s`：`/slip/state` 里进入非 normal/非 S0 的次数与累计时长
 - `min_clearance_m`：轨迹离已知障碍的最近距离
-- `map_known` / `map_isolated`：`/mock/map` 的已知栅格率与孤立障碍率
+- `map_known` / `map_isolated`：`/map` 的已知栅格率与孤立障碍率
+
+## 在 RViz 里看车
+
+- **必须用沙盒的 domain（默认 42）**：点窗口右上角「RViz」，它会自动注入
+  domain 并加载本目录的 `sandbox.rviz`（已含 Map `/map`、LaserScan `/scan`、
+  TF、RobotModel `/robot_description`，Fixed Frame = `map`）。
+  不要从桌面终端直接敲 `rviz2`：桌面交互 shell 会读 `~/.bashrc` 里的
+  `ROS_DOMAIN_ID=0`，跑到 domain 0 上就只剩网格，地图显示 “No tf data”，
+  也收不到车。要手敲就先 `export ROS_DOMAIN_ID=42`（放在 source 之后）。
+- 车壳来自 URDF：`sim_explore*.sh` 场景会自动起
+  `fishbot_bringup urdf2tf.launch.py`（robot_state_publisher 提供
+  `/robot_description` 和 `base_link→laser_frame` 静态 TF）；建图类场景
+  （`sim_mapping*.sh`）经由 `mapping.launch.py` 本来就带。
+- mock 自己发的 `base_link→laser_frame` 与 URDF 对齐为 `(0, 0, 0.075)`，
+  两边数值一致，不会再出现“谁后发谁生效”的雷达位置漂移。
 
 ## 隔离要点
 

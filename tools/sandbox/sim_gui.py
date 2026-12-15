@@ -337,8 +337,16 @@ class SandboxApp(tk.Tk):
     def on_rviz(self):
         env = simcore.child_env(self.state_data.get("domain", 42),
                                 self.state_data.get("http_port", 8180))
+        # 用沙盒自带的 rviz 配置：Fixed Frame=map，已配好 Map(/map, Transient Local)、
+        # LaserScan(/scan)、TF 和 RobotModel(/robot_description)，省得每开一次手加显示项。
+        # 注意不要从桌面终端直接敲 rviz2：桌面 bash 会读 ~/.bashrc 里的
+        # ROS_DOMAIN_ID=0，跑到别的 domain，就会显示 “No tf data” 且看不见车。
+        cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           'sandbox.rviz')
+        args = ' -d "%s"' % cfg if os.path.exists(cfg) else ''
         script = ("source /opt/ros/humble/setup.bash; "
-                  "source $HOME/fishbot_full_ws/install/setup.bash; rviz2")
+                  "source $HOME/fishbot_full_ws/install/setup.bash; rviz2"
+                  + args)
         try:
             subprocess.Popen(["x-terminal-emulator", "-e", "bash", "-lc", script], env=env)
         except FileNotFoundError:

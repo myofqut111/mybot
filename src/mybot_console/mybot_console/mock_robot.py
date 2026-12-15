@@ -297,8 +297,12 @@ class MockRobot(Node):
         base.header.stamp = stamp
         base.header.frame_id = 'base_link'
         base.child_frame_id = 'laser_frame'
-        base.transform.translation.x = 0.10
-        base.transform.translation.z = 0.20
+        # 与 mybot_description/urdf/mybot.urdf 的 laser_joint 保持一致（0,0,0.075）。
+        # 原来写的是 (0.10,0,0.20)，和 robot_state_publisher 发的 /tf_static 打架，
+        # 两边谁后发谁生效，RViz/建图看到的雷达位置会随机偏移。
+        base.transform.translation.x = 0.0
+        base.transform.translation.y = 0.0
+        base.transform.translation.z = 0.075
         base.transform.rotation.w = 1.0
         self._tf_static_pub.sendTransform([base])
 
