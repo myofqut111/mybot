@@ -371,3 +371,46 @@ class StuckWindowsEscapeTest(unittest.TestCase):
         self.assertEqual(m.state, st.NORMAL)
         self.assertIsNotNone(hit)
         self.assertIn('放弃本轮', hit['reason'])
+
+
+class ProbePendingInCheckTest(unittest.TestCase):
+    """CHECK 期发出 probe 后，在探针未回执前不能提前宣布 recovered。"""
+
+    def test_clean_window_during_probe_waits_for_report(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0, 'action_timeout_s': 4.0})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))
+        m.on_action_done(0.6, ok=True, moved=0.12)   # back -> slow_go
+        m.on_action_done(1.0, ok=True, moved=0.10)   # go -> CHECK
+        m.step(2.0, verdict())                       # 第 1 个干净窗
+        probe = m.step(2.4, verdict())               # 第 2 个干净窗 -> probe
+        self.assertEqual(probe['action'], 'probe')
+        self.assertIsNotNone(m.pending_action)
+
+        # probe 还在执行时再来一个干净窗，不能提前恢复成 NORMAL
+        mid = m.step(2.8, verdict())
+        self.assertIsNone(mid['action'])
+        self.assertEqual(m.state, st.CHECK)
+        self.assertIn('probing', mid['reason'])
+
+        # 收到 probe 回执并通过 settle + 复检窗后才恢复 NORMAL
+        m.on_action_done(3.0, ok=True, moved=0.05)
+        out = m.step(3.5, verdict())
+        self.assertEqual(out['action'], 'recovered')
+        self.assertEqual(m.state, st.NORMAL)
+
+    def test_probe_timeout_in_check_unblocks_recovery(self):
+        m = st.SlipStateMachine({'confirm_window_s': 0.0, 'action_timeout_s': 2.0})
+        m.step(0.0, verdict('LINEAR_SLIP', denc=0.06))
+        m.step(0.3, verdict('LINEAR_SLIP', denc=0.06))
+        m.on_action_done(0.6, ok=True, moved=0.12)
+        m.on_action_done(1.0, ok=True, moved=0.10)
+        m.step(2.0, verdict())
+        probe = m.step(2.4, verdict())
+        self.assertEqual(probe['action'], 'probe')
+        self.assertEqual(m.action_deadline, 6.4)
+        # 回执丢失并在 action_deadline 之后再来干净窗，应清理挂起探针并继续恢复
+        out = m.step(7.0, verdict())
+        self.assertIsNone(m.pending_action)
+        self.assertEqual(out['action'], 'recovered')
+        self.assertEqual(m.state, st.NORMAL)

@@ -457,3 +457,47 @@ class ReachabilityTest(BaseCase):
         e = self.make(traversable_clearance_m=0.0)
         e.start((0.3, 1.5), now=0.0)
         self.assertIsNotNone(e.step(self.grid, (0.3, 1.5), now=1.0))
+
+
+class SlipPauseAndResizeTest(BaseCase):
+    """打滑暂停恢复选点、转圈恢复、回家被打断后重派，以及扩图同步覆盖层。"""
+
+    def test_on_slip_paused_from_navigate_resets_to_select_without_failure(self):
+        e = self.make()
+        e.start((0.3, 1.5), now=0.0)
+        cmd = e.step(self.grid, (0.3, 1.5), now=1.0)
+        self.assertEqual(e.state, ex.NAVIGATE)
+        e.on_slip_paused(now=2.0)
+        self.assertEqual(e.state, ex.SELECT)
+        self.assertEqual(e.blacklist, [])
+        self.assertEqual(e.consecutive_failures, 0)
+        self.assertEqual(e.stats['failed'], 0)
+        # 长时间打滑等待后恢复，也不能因旧 nav_started 超时
+        cmd2 = e.step(self.grid, (0.3, 1.5), now=150.0)
+        self.assertIsNotNone(cmd2)
+        self.assertEqual(cmd2['action'], 'navigate')
+        self.assertAlmostEqual(cmd2['x'], cmd['x'], places=4)
+        self.assertAlmostEqual(cmd2['y'], cmd['y'], places=4)
+
+    def test_on_slip_paused_during_return_home_reissues_home(self):
+        e = self.make(return_home=True, max_duration_s=5.0)
+        e.start((0.3, 1.5), now=0.0)
+        cmd = e.step(self.grid, (0.3, 1.5), now=10.0)
+        self.assertEqual(cmd['kind'], 'home')
+        self.assertEqual(e.state, ex.RETURN_HOME)
+        e.on_slip_paused(now=12.0)
+        self.assertEqual(e.state, ex.SELECT)
+        cmd2 = e.step(self.grid, (0.3, 1.5), now=20.0)
+        self.assertEqual(cmd2['kind'], 'home')
+        self.assertEqual(e.state, ex.RETURN_HOME)
+
+    def test_visited_syncs_when_slam_map_expands(self):
+        e = self.make()
+        e.start((0.3, 1.5), now=0.0)
+        e.step(self.grid, (0.3, 1.5), now=1.0)
+        bigger = ex.frontier_mod.Grid(
+            100, 100, 0.05, -1.0, -1.0, [-1] * (100 * 100))
+        e.step(bigger, (0.3, 1.5), now=2.0)
+        self.assertEqual((e.visited.width, e.visited.height), (100, 100))
+        gx, gy = bigger.world_to_cell(0.3, 1.5)
+        self.assertTrue(e.visited.is_visited(gx, gy))

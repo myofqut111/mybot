@@ -40,7 +40,7 @@ def _nodes(context):
 
     nodes = [
         Node(
-            package='fishbot_slip',
+            package='mybot_slip',
             executable='slip_node',
             name='slip_node',
             output='both',
@@ -64,7 +64,7 @@ def _nodes(context):
             }],
         ),
         Node(
-            package='fishbot_slip',
+            package='mybot_slip',
             executable='slip_executor',
             name='slip_executor',
             output='both',
@@ -76,7 +76,7 @@ def _nodes(context):
     ]
     if mux:
         nodes.append(Node(
-            package='fishbot_slip',
+            package='mybot_slip',
             executable='cmd_mux',
             name='cmd_mux',
             output='both',

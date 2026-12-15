@@ -266,6 +266,43 @@ class CriteriaTest(unittest.TestCase):
         r = criteria.evaluate(w, p, fit=f)
         self.assertTrue(r['slip'])
 
+    def test_clockwise_angular_slip_detected(self):
+        # 顺时针旋转（负数）时同样应检出 ANGULAR_SLIP
+        b = 0.175
+        dl = -0.5 * b * (-0.15)
+        dr = 0.5 * b * (-0.15)
+        r = criteria.evaluate(win(denc=0.0, dtheta_enc=-0.15, dtheta_imu=-0.02,
+                                  cmd=(0.0, -0.5), d_left=dl, d_right=dr),
+                              fit=fit(dx=0.0))
+        self.assertTrue(r['slip'])
+        self.assertEqual(r['type'], 'ANGULAR_SLIP')
+
+    def test_pure_angular_slip_not_hijacked_by_stall(self):
+        # 原地打转且陀螺=0 时，编码器在转，不应被 STALL 吞掉
+        b = 0.175
+        dl = -0.5 * b * 0.18
+        dr = 0.5 * b * 0.18
+        r = criteria.evaluate(win(denc=0.0, dtheta_enc=0.18, dtheta_imu=0.0,
+                                  cmd=(0.0, 0.6), d_left=dl, d_right=dr),
+                              fit=fit(dx=0.0))
+        self.assertTrue(r['slip'])
+        self.assertEqual(r['type'], 'ANGULAR_SLIP')
+
+    def test_reverse_linear_slip_not_misclassified_as_overrun(self):
+        # 倒车空转：denc < 0 而车体未动，应判 LINEAR_SLIP，不能反算成 OVERRUN
+        r = criteria.evaluate(win(denc=-0.06, cmd=(-0.18, 0.0), dtheta_imu=0.0,
+                                  d_left=-0.06, d_right=-0.06),
+                              fit=fit(dx=0.0))
+        self.assertTrue(r['slip'])
+        self.assertEqual(r['type'], 'LINEAR_SLIP')
+
+    def test_single_wheel_spinout_detected(self):
+        # 左轮疯狂空转（d_left >> exp_l）也要判成 WHEEL_L
+        r = criteria.evaluate(win(denc=0.04, d_left=0.15, d_right=0.04, dtheta_imu=0.0),
+                              fit=fit(dx=0.04))
+        self.assertTrue(r['slip'])
+        self.assertEqual(r['type'], 'WHEEL_L')
+
 
 if __name__ == '__main__':
     unittest.main()

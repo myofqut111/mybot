@@ -373,11 +373,21 @@ class SlipStateMachine(object):
             # 还没好：回到恢复
             self.clean_count = 0
             self.probed = False
+            self.pending_action = None
+            self.action_deadline = None
+            self.last_action = None
             self.state = SLIP
             self.slip_count = 1
             self.first_slip_at = now
             self.type = verdict.get('type')
             return self._idle('still slipping')
+        if self.pending_action is not None:
+            if self.action_deadline is not None and now >= self.action_deadline:
+                self.pending_action = None
+                self.action_deadline = None
+                self.last_action = None
+            else:
+                return self._idle('probing')
         if not self.probed:
             # 方案 §9.5：静止 0.3 s 后先采两个非重叠窗，全满足才做 0.05 m 试探
             if self.clean_count + 1 < self.p['release_windows']:

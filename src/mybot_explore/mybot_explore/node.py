@@ -46,7 +46,6 @@ from . import explorer as explorer_mod
 from . import frontier
 from . import slip as slip_mod
 from . import pgm
-from .explorer import _wrap_angle
 
 try:                                    # nav2 没装时也能起"看图模式"
     from nav2_msgs.action import NavigateToPose
@@ -118,6 +117,11 @@ class ExplorerNode(Node):
         self._explorer = explorer_mod.Explorer(self._explorer_params())
         self._goal_handle = None
         self._pending_goal = False
+        self._cancel_pending_goal = False
+        self._nav_epoch = 0
+        self._goal_futures = {}
+        self._spin_futures = {}
+        self._slip_cancelled_handles = set()
         # 打滑保护：S2/S3/S4 期间暂停选点，因此被取消的目标不计入失败
         self._paused_by_slip = False
         self._resume_after = 0.0
@@ -148,6 +152,7 @@ class ExplorerNode(Node):
         self._s2_keepout_at = 0.0
         self._seed_keepouts()
         self._last_scan_msg = None
+        self._last_slip_scan_msg = None
         self._cmd_linear = 0.0
         self._cmd_angular = 0.0
         self._gate_closed = False
@@ -257,6 +262,11 @@ class ExplorerNode(Node):
         if self._static_map:
             return                        # 用直读的地图，别被外部 /map 覆盖
         self._grid = frontier.Grid.from_msg(msg)
+        for segment in self._wall_segments:
+            try:
+                self._stamp_wall_into(self._grid, segment)
+            except Exception:                             # noqa: BLE001
+                continue
 
     def _on_scan(self, msg):
         self._scan_stamp = msg.header.stamp
@@ -353,6 +363,15 @@ class ExplorerNode(Node):
             response.success = False
             response.message = '当前是看图模式（drive:=false），不会开车'
             return response
+        self._nav_epoch += 1
+        self._cancel_goal()
+        self._done_logged = False
+        self._saved_once = False
+        self._paused_by_slip = False
+        self._resume_after = 0.0
+        self._last_goal = None
+        self._cancel_pending_goal = bool(self._pending_goal)
+        self._slip_cancelled_handles.clear()
         self._explorer = explorer_mod.Explorer(self._explorer_params())
         self._seed_keepouts()
         self._explorer.start((pose[0], pose[1]), self._now())
@@ -363,6 +382,12 @@ class ExplorerNode(Node):
 
     def _on_stop(self, request, response):
         was = self._explorer.state
+        if was in (explorer_mod.NAVIGATE, explorer_mod.LOOK_AROUND, explorer_mod.RETURN_HOME):
+            if self._goal_handle is not None:
+                self._slip_cancelled_handles.add(id(self._goal_handle))
+            if self._spin_handle is not None:
+                self._slip_cancelled_handles.add(id(self._spin_handle))
+        self._nav_epoch += 1
         self._explorer._finish('stopped_by_user')
         self._cancel_goal()
         response.success = True
@@ -501,8 +526,9 @@ class ExplorerNode(Node):
         if not bool(self.get_parameter('slip_enabled').value):
             return
         scan_msg = self._last_scan_msg
-        if scan_msg is None:
+        if scan_msg is None or scan_msg is self._last_slip_scan_msg:
             return
+        self._last_slip_scan_msg = scan_msg
         scan = {'ranges': list(scan_msg.ranges),
                 'angle_min': scan_msg.angle_min,
                 'angle_increment': scan_msg.angle_increment,
@@ -613,6 +639,17 @@ class ExplorerNode(Node):
         所以不关扫描门控，只取消目标、标一段短墙、把这一片拉黑。
         """
         self._blocked_hits = getattr(self, '_blocked_hits', 0) + 1
+        if pose is None:
+            self.get_logger().warning(
+                '疑似被顶住（台阶/矮障）：暂无定位，odom %.2f 秒里涨了 %.2f m，'
+                '但 %.1f m 内 %d 束扫描只变了 %.0f%%'
+                % (float(self.get_parameter('block_window_s').value),
+                   result.get('block_odom_moved', 0.0),
+                   float(self.get_parameter('block_scan_near_m').value),
+                   result.get('block_hits', 0),
+                   result.get('block_ratio', 0.0) * 100.0))
+            self._cancel_goal()
+            return
         self.get_logger().warning(
             '疑似被顶住（台阶/矮障）：车在 (%.2f, %.2f)，odom %.2f 秒里涨了 %.2f m，'
             '但 %.1f m 内 %d 束扫描只变了 %.0f%%'
@@ -632,6 +669,16 @@ class ExplorerNode(Node):
 
     def _on_slip_confirmed(self, now, pose, result):
         self._slips += 1
+        if pose is None:
+            self.get_logger().warning(
+                '疑似低矮障碍：暂无定位，打滑——odom 说在走，'
+                '扫描只变了 %.0f%%（近场 %.1f m 内 %d 束），map→odom 漂了 %.2f m'
+                % (result.get('ratio', 0.0) * 100.0,
+                   result.get('near_m', 0.0), result.get('hits', 0),
+                   result.get('map_odom_moved', 0.0)))
+            self._cancel_goal()
+            self._close_gate('打滑确认')
+            return
         self.get_logger().warning(
             '疑似低矮障碍：车在 (%.2f, %.2f) 打滑——odom 说在走，'
             '扫描只变了 %.0f%%（近场 %.1f m 内 %d 束），map→odom 漂了 %.2f m'
@@ -646,6 +693,9 @@ class ExplorerNode(Node):
             pose, float(self.get_parameter('slip_confirm_s').value),
             '低矮障碍打滑')
 
+    def _stamp_wall_into(self, grid, segment):
+        return blocked_mod.stamp_wall(grid, segment)
+
     def _mark_blocked_wall(self, pose):
         """车头前沿画一条 0.5 m 短墙——只标有物证的那一段。"""
         segment = blocked_mod.wall_segment(
@@ -655,7 +705,7 @@ class ExplorerNode(Node):
         self._wall_segments.append(segment)
         if self._grid is not None:
             try:
-                cells = blocked_mod.stamp_wall(self._grid, segment)
+                cells = self._stamp_wall_into(self._grid, segment)
                 self.get_logger().info('已在图上标出 %d 格短墙' % cells)
             except Exception as error:                    # noqa: BLE001
                 self.get_logger().warning('标短墙失败：%s' % error)
@@ -802,6 +852,8 @@ class ExplorerNode(Node):
                                    % (cmd.get('reason', ''),
                                       self._last_goal[0] if self._last_goal else 0.0,
                                       self._last_goal[1] if self._last_goal else 0.0))
+            if self._goal_handle is not None:
+                self._slip_cancelled_handles.add(id(self._goal_handle))
             self._cancel_goal()
             return
         if cmd['action'] == 'spin':
@@ -850,20 +902,40 @@ class ExplorerNode(Node):
                                % (kind, cmd['x'], cmd['y'], cmd.get('score', 0.0)))
         self._pending_goal = True
         future = self._nav.send_goal_async(goal)
-        future.add_done_callback(self._on_goal_response)
+        future.add_done_callback(
+            lambda fut, ep=self._nav_epoch: self._on_goal_response(fut, ep))
 
-    def _on_goal_response(self, future):
+    def _on_goal_response(self, future, epoch=None):
         handle = future.result()
         self._pending_goal = False
+        if (epoch is not None and epoch != self._nav_epoch) \
+                or self._paused_by_slip or self._cancel_pending_goal:
+            self._cancel_pending_goal = False
+            if handle.accepted:
+                handle.cancel_goal_async()
+            return
         if not handle.accepted:
             self.get_logger().warn('目标被 Nav2 拒绝')
             self._explorer.on_navigation_result(False, self._now(), 'rejected')
             return
         self._goal_handle = handle
-        handle.get_result_async().add_done_callback(self._on_goal_result)
+        res_future = handle.get_result_async()
+        self._goal_futures[id(res_future)] = handle
+        res_future.add_done_callback(self._on_goal_result)
 
     def _on_goal_result(self, future):
+        handle = self._goal_futures.pop(id(future), None)
         status = future.result().status
+        if handle is not None and id(handle) in self._slip_cancelled_handles:
+            self._slip_cancelled_handles.discard(id(handle))
+            if self._goal_handle is handle:
+                self._goal_handle = None
+                self._last_goal = None
+            self.get_logger().info(
+                '导航结束：状态 %d（主动取消/打滑暂停，不计入失败）' % status)
+            return
+        if handle is not None and self._goal_handle is not None and handle is not self._goal_handle:
+            return
         ok = (status == 4)                       # GoalStatus.STATUS_SUCCEEDED
         self._goal_handle = None
         self._last_goal = None
@@ -878,9 +950,8 @@ class ExplorerNode(Node):
     def _spin(self, cmd):
         """到点后原地转一圈：用 Nav2 的 Spin action，不自己写运动控制。
 
-        nav2 的 Spin 目标 `target_yaw` 是**绝对朝向**：直接给 yaw+2π 会被
-        归一化成当前朝向（等于不动）。所以按 delta 拆成若干次 ≤180° 的
-        绝对转向，一次转完再转下一次。
+        Nav2 的 Spin 目标 `target_yaw` 是相对当前朝向的旋转角（正逆时针）。
+        按 delta 拆成若干段 ≤π，一段转完再发下一段。
         """
         self._spin_delta = float(cmd.get('delta', math.pi))
         self._spin_speed = float(cmd.get('speed', 1.2))
@@ -909,28 +980,47 @@ class ExplorerNode(Node):
             self._explorer.on_spin_result(False, self._now(), 'no_spin_server')
             return
 
-        pose = self._pose()
-        yaw0 = pose[2] if pose is not None else 0.0
         goal = Spin.Goal()
-        goal.target_yaw = _wrap_angle(yaw0 + self._spin_delta)
+        goal.target_yaw = float(self._spin_delta)
         goal.time_allowance.sec = int(self._spin_timeout)
-        self.get_logger().info('到点转圈：第 %d/%d 段，目标朝向 %.2f rad'
-                               % (self._spin_left, self._spin_left,
-                                  goal.target_yaw))
+        self.get_logger().info('到点转圈：剩余 %d 段，相对转角 %.2f rad'
+                               % (self._spin_left, goal.target_yaw))
         future = self._spin_client.send_goal_async(goal)
-        future.add_done_callback(self._on_spin_response)
+        future.add_done_callback(
+            lambda fut, ep=self._nav_epoch: self._on_spin_response(fut, ep))
 
-    def _on_spin_response(self, future):
+    def _on_spin_response(self, future, epoch=None):
         handle = future.result()
+        if ((epoch is not None and epoch != self._nav_epoch)
+                or self._paused_by_slip or self._spin_left <= 0
+                or self._explorer.state != explorer_mod.LOOK_AROUND):
+            if handle.accepted:
+                handle.cancel_goal_async()
+            return
         if not handle.accepted:
             self.get_logger().warn('转圈目标被拒绝')
             self._explorer.on_spin_result(False, self._now(), 'rejected')
             return
         self._spin_handle = handle
-        handle.get_result_async().add_done_callback(self._on_spin_done)
+        res_future = handle.get_result_async()
+        self._spin_futures[id(res_future)] = handle
+        res_future.add_done_callback(self._on_spin_done)
 
     def _on_spin_done(self, future):
+        handle = self._spin_futures.pop(id(future), None)
         status = future.result().status
+        if handle is not None and id(handle) in self._slip_cancelled_handles:
+            self._slip_cancelled_handles.discard(id(handle))
+            if self._spin_handle is handle:
+                self._spin_handle = None
+            return
+        if self._paused_by_slip:
+            if handle is None or self._spin_handle is handle:
+                self._spin_handle = None
+            self._spin_left = 0
+            return
+        if handle is not None and self._spin_handle is not None and handle is not self._spin_handle:
+            return
         self._spin_handle = None
         ok = (status == 4)
         self._spin_left -= 1
@@ -944,6 +1034,13 @@ class ExplorerNode(Node):
         if self._goal_handle is not None:
             self._goal_handle.cancel_goal_async()
             self._goal_handle = None
+        if self._pending_goal:
+            self._cancel_pending_goal = True
+        if self._spin_handle is not None:
+            self._spin_handle.cancel_goal_async()
+            self._spin_handle = None
+        self._spin_left = 0
+        self._last_goal = None
 
     # -------------------------------------------------------------- 打滑保护
     def _on_slip_state(self, msg):
@@ -971,11 +1068,16 @@ class ExplorerNode(Node):
             self._paused_by_slip = True
             self._resume_after = 0.0
             if self._goal_handle is not None:
+                self._slip_cancelled_handles.add(id(self._goal_handle))
+            if self._spin_handle is not None:
+                self._slip_cancelled_handles.add(id(self._spin_handle))
+            if self._goal_handle is not None or self._spin_handle is not None or self._pending_goal:
                 self.get_logger().warn(
                     '打滑保护：暂停探索（%s），取消当前目标（不计入失败）' % state)
                 self._cancel_goal()
             else:
                 self.get_logger().warn('打滑保护：暂停探索（%s）' % state)
+            self._explorer.on_slip_paused(self._now())
         elif state == 'S0' and self._paused_by_slip:
             self._paused_by_slip = False
             self._resume_after = self._now() + 2.0

@@ -94,6 +94,19 @@ class StatsTest(unittest.TestCase):
         v.reset()
         self.assertEqual(v.count(), 0)
 
+    def test_sync_with_grid_preserves_world_cells_across_resize_and_shift(self):
+        g1 = make_grid(20, 20, 0.1, origin=(0.0, 0.0))
+        v = VisitedLayer.from_grid(g1)
+        v.mark_circle(1.0, 1.0, 0.15, g1)
+        # SLAM 扩图且原点负向移动
+        g2 = make_grid(60, 60, 0.1, origin=(-2.0, -2.0))
+        changed = v.sync_with_grid(g2)
+        self.assertTrue(changed)
+        self.assertEqual((v.width, v.height), (60, 60))
+        gx2, gy2 = g2.world_to_cell(1.0, 1.0)
+        self.assertTrue(v.is_visited(gx2, gy2))
+        self.assertFalse(v.sync_with_grid(g2))
+
 
 if __name__ == '__main__':
     unittest.main()

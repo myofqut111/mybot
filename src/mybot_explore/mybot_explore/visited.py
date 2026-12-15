@@ -136,6 +136,45 @@ class VisitedLayer(object):
     def reset(self):
         self.bits = bytearray(self.width * self.height)
 
+    def sync_with_grid(self, grid):
+        """SLAM 扩图或原点平移时重锚并搬移已走过格子，避免覆盖层错位或越界。"""
+        if grid is None:
+            return False
+        new_w = int(grid.width)
+        new_h = int(grid.height)
+        new_res = float(grid.resolution) or 0.05
+        new_ox = float(grid.origin_x)
+        new_oy = float(grid.origin_y)
+        if (new_w == self.width and new_h == self.height
+                and abs(new_res - self.resolution) < 1e-9
+                and abs(new_ox - self.origin_x) < 1e-9
+                and abs(new_oy - self.origin_y) < 1e-9):
+            return False
+
+        new_bits = bytearray(new_w * new_h)
+        old_res = self.resolution
+        for gy in range(self.height):
+            row = gy * self.width
+            wy = self.origin_y + (gy + 0.5) * old_res
+            ny = int(math.floor((wy - new_oy) / new_res))
+            if ny < 0 or ny >= new_h:
+                continue
+            new_row = ny * new_w
+            for gx in range(self.width):
+                if not self.bits[row + gx]:
+                    continue
+                wx = self.origin_x + (gx + 0.5) * old_res
+                nx = int(math.floor((wx - new_ox) / new_res))
+                if 0 <= nx < new_w:
+                    new_bits[new_row + nx] = 1
+        self.width = new_w
+        self.height = new_h
+        self.resolution = new_res
+        self.origin_x = new_ox
+        self.origin_y = new_oy
+        self.bits = new_bits
+        return True
+
 
 def free_mask_of(grid, occupied_thresh=50):
     """把 Grid 转成"是否空闲"的布尔列表，给 coverage() 用。"""

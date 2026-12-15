@@ -181,7 +181,8 @@ def evaluate(win, params=None, fit=None):
     cmd_active = abs(cmd_v) >= p['stall_cmd_linear'] or abs(cmd_w) >= p['stall_cmd_angular']
     if cmd_active and win.get('odom_ok'):
         no_travel = abs(denc) < p['stall_eps_m']
-        no_turn = abs(_wz_ref) / dt < p['stall_eps_omega']
+        ang_seen = max(abs(dtheta_enc), abs(dtheta_imu or 0.0))
+        no_turn = (ang_seen / dt) < p['stall_eps_omega'] if dt else True
         if no_travel and no_turn:
             ratios['stall'] = 1.0
             cands.append(('STALL', 1.0, '有指令（v=%.2f w=%.2f）但 odom 位移 %.3fm、转角 %.3frad'
@@ -189,7 +190,8 @@ def evaluate(win, params=None, fit=None):
 
     # ---------- P4 旋转滑移：编码器说转了，陀螺说不转 ----------
     if dtheta_imu is not None and abs(dtheta_enc) >= p['omega_min'] * dt:
-        s_w = _slip_ratio(dtheta_enc, dtheta_imu, floor=p['omega_min'] * dt)
+        ang_sign = 1.0 if dtheta_enc >= 0.0 else -1.0
+        s_w = _slip_ratio(abs(dtheta_enc), ang_sign * dtheta_imu, floor=p['omega_min'] * dt)
         ratios['omega'] = s_w
         # 真滑移是「转得比说的少」，两者方向一致；方向相反多半是左右轮接线
         # 或者陀螺符号反了，那不是滑移，报出来会把人带偏（真机上见过 0.69 vs -0.30）。
@@ -214,14 +216,14 @@ def evaluate(win, params=None, fit=None):
         half = 0.5 * p['wheel_base_m'] * dtheta_imu
         exp_l = dx - half
         exp_r = dx + half
-        s_l = _slip_ratio(exp_l, win['d_left'], floor=v_floor)
-        s_r = _slip_ratio(exp_r, win['d_right'], floor=v_floor)
+        s_l = abs(win['d_left'] - exp_l) / max(abs(win['d_left']), abs(exp_l), v_floor)
+        s_r = abs(win['d_right'] - exp_r) / max(abs(win['d_right']), abs(exp_r), v_floor)
         ratios['wheel_l'] = s_l
         ratios['wheel_r'] = s_r
         if s_l >= p['r_wheel'] and s_l > s_r + 0.1:
-            cands.append(('WHEEL_L', s_l, '左轮走了 %.3fm，车体只走了 %.3fm' % (win['d_left'], exp_l)))
+            cands.append(('WHEEL_L', s_l, '左轮走了 %.3fm，期望 %.3fm' % (win['d_left'], exp_l)))
         elif s_r >= p['r_wheel'] and s_r > s_l + 0.1:
-            cands.append(('WHEEL_R', s_r, '右轮走了 %.3fm，车体只走了 %.3fm' % (win['d_right'], exp_r)))
+            cands.append(('WHEEL_R', s_r, '右轮走了 %.3fm，期望 %.3fm' % (win['d_right'], exp_r)))
 
     # ---------- P1 直行滑移：轮子说走了，激光说没走 ----------
     # 但 ICP 在长走廊会陷局部极小（车走了 6.6 cm 却算出 dx≈0），单看 dx 会把
@@ -237,9 +239,10 @@ def evaluate(win, params=None, fit=None):
                   and (fit['coverage'] or 0.0) >= p['scan_valid_ratio'])
     if (scan_trusted or static_fit) and not turning \
             and abs(denc) > effective_threshold(denc, p):
-        s = _slip_ratio(denc, fit['dx'], floor=v_floor)
+        lin_sign = 1.0 if denc >= 0.0 else -1.0
+        s = _slip_ratio(abs(denc), lin_sign * (fit['dx'] or 0.0), floor=v_floor)
         ratios['linear'] = s
-        shortfall = denc - (fit['dx'] or 0.0)
+        shortfall = abs(denc) - lin_sign * (fit['dx'] or 0.0)
         # 低速度下 ICP 的绝对误差和位移同量级，差得不够多就不判
         if s >= p['r_high'] and shortfall >= p['min_shortfall_m'] * k and scan_static:
             cands.append(('LINEAR_SLIP', s,

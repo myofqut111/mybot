@@ -109,6 +109,18 @@ class Explorer(object):
         self.loop_closure = ''
         self.home_arrived_at = None
         self.settle_until = None
+        self.nav_target = None
+        self.nav_kind = ''
+        self._near_since = None
+        self._pending_home_retry = False
+        self.select_not_before = 0.0
+        self._no_frontier_since = None
+        self._unknown_at_grace = None
+        self._ref_x = None
+        self._ref_y = None
+        self._ref_yaw = None
+        self.consecutive_failures = 0
+        self.too_many_failures = False
         self.start_pose = None
         self.pose = None
 
@@ -125,6 +137,7 @@ class Explorer(object):
         self._no_frontier_since = None
         self._unknown_at_grace = None
         self._near_since = None
+        self._pending_home_retry = False
         self._now = 0.0
         self.last_cancel_reason = ''
 
@@ -164,6 +177,18 @@ class Explorer(object):
         self.loop_closure = ''
         self.home_arrived_at = None
         self.settle_until = None
+        self.nav_target = None
+        self.nav_kind = ''
+        self._near_since = None
+        self._pending_home_retry = False
+        self.select_not_before = 0.0
+        self._no_frontier_since = None
+        self._unknown_at_grace = None
+        self._ref_x = None
+        self._ref_y = None
+        self._ref_yaw = None
+        self.consecutive_failures = 0
+        self.too_many_failures = False
 
     def finished(self):
         return self.state == DONE
@@ -189,9 +214,7 @@ class Explorer(object):
                 if self.params.get('look_around', True):
                     self.state = LOOK_AROUND
                     self.look_around_at = now
-                    # nav2 的 Spin 是"转到绝对朝向"，不是"转多少度"：
-                    # 直接给 current+2π 会被归一化成 0（原地不动）。
-                    # 所以拆成若干次 ≤180° 的绝对转向。
+                    # 拆成若干次 ≤180° 的相对转向，避免 Nav2 对 ±π 边界归一化后原地不动。
                     total = abs(float(self.params['look_around_yaw']))
                     rounds = max(1, int(math.ceil(total / math.pi - 1e-6)))
                     return {
@@ -226,9 +249,13 @@ class Explorer(object):
     # ------------------------------------------------------------------
 
     def ensure_visited(self, grid):
-        """按地图尺寸建覆盖层（幂等）。测试里可以先手动建好再预标记。"""
-        if self.visited is None and grid is not None:
+        """按地图尺寸建覆盖层，并在 SLAM 扩图时自动同步缩放/重锚。"""
+        if grid is None:
+            return self.visited
+        if self.visited is None:
             self.visited = visited_mod.VisitedLayer.from_grid(grid)
+        else:
+            self.visited.sync_with_grid(grid)
         return self.visited
 
     def _observe(self, pose, now, grid):
@@ -281,6 +308,9 @@ class Explorer(object):
         # 留几秒冷却，让控制器先把上一次的取消收干净。
         if now < self.select_not_before:
             return None
+        if self._pending_home_retry:
+            self._pending_home_retry = False
+            return self._begin_return_home(self.stop_reason or 'map_complete')
         if grid is None:
             return None
 
@@ -491,6 +521,23 @@ class Explorer(object):
                 self.stats.get('look_around_failures', 0) + 1
         self.look_around_at = now
         self.state = SELECT
+
+    def on_slip_paused(self, now):
+        """打滑保护触发暂停时，把进行中的导航/转圈收口到 SELECT（不计失败、不拉黑）。"""
+        self._now = now
+        if self.state == NAVIGATE:
+            self.nav_target = None
+            self.nav_kind = ''
+            self._near_since = None
+            self.state = SELECT
+        elif self.state == LOOK_AROUND:
+            self.state = SELECT
+        elif self.state == RETURN_HOME:
+            self.nav_target = None
+            self.nav_kind = ''
+            self._near_since = None
+            self._pending_home_retry = True
+            self.state = SELECT
 
     # ------------------------------------------------------------------
     # 收工

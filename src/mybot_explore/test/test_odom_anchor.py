@@ -164,3 +164,27 @@ class QuaternionObjectTest(unittest.TestCase):
         q = odom_anchor._quat_of(yaw)
         self.assertAlmostEqual(odom_anchor._yaw_of(self._Q(*q)), yaw, places=6)
         self.assertAlmostEqual(odom_anchor._yaw_of(q), yaw, places=6)
+
+
+class SE2RigidTransformTest(unittest.TestCase):
+    """yaw 重锚后必须旋转后续位移矢量，且多次冻结 discarded_m 不受历史偏移污染。"""
+
+    def test_rotates_displacement_after_yaw_reanchor(self):
+        anchor = odom_anchor.OdomAnchor()
+        anchor.freeze((0.0, 0.0, 0.0))
+        # 打滑让原始航向偏了 +pi/2，实际车头朝向 0
+        out = anchor.resume((0.0, 0.0, math.pi / 2.0))
+        self.assertAlmostEqual(out[0], 0.0, places=6)
+        self.assertAlmostEqual(out[1], 0.0, places=6)
+        self.assertAlmostEqual(out[2], 0.0, places=6)
+        # 之后原始沿 +y 走 1.0 m（因为原始 yaw=pi/2），真实位姿应沿世界 +x 走 1.0 m
+        moved = anchor.update((0.0, 1.0, math.pi / 2.0))
+        self.assertAlmostEqual(moved[0], 1.0, places=6)
+        self.assertAlmostEqual(moved[1], 0.0, places=6)
+        self.assertAlmostEqual(moved[2], 0.0, places=6)
+
+    def test_discarded_distance_ignores_prior_offset(self):
+        anchor = odom_anchor.OdomAnchor(offset=(10.0, 0.0, 0.0))
+        anchor.freeze((0.5, 0.0, 0.0))    # 原始 (0.5, 0, 0) 对外 (10.5, 0, 0)
+        anchor.resume((0.8, 0.0, 0.0))    # 冻结期间只打滑了 0.3 m，不能把历史 10 m 偏移算进去
+        self.assertAlmostEqual(anchor.snapshot()['discarded_m'], 0.3, places=6)

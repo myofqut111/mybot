@@ -92,7 +92,7 @@ class SlipExecutor(Node):
         self.create_subscription(String, get('action_topic'), self._on_action, 10)
         self.create_subscription(Odometry, get('odom_topic'), self._on_odom, qos)
         self.create_subscription(Imu, get('imu_topic'), self._on_imu, 20)
-        self.create_subscription(LaserScan, get('scan_topic'), self._on_scan, 5)
+        self.create_subscription(LaserScan, get('scan_topic'), self._on_scan, qos)
         self.create_subscription(Twist, get('cmd_topic'), self._on_cmd, 20)
         self.cmd_pub = self.create_publisher(Twist, get('cmd_topic'), 10)
         self.report_pub = self.create_publisher(String, get('report_topic'), 10)
@@ -182,14 +182,20 @@ class SlipExecutor(Node):
     def _on_scan(self, msg):
         """激光量位移：打滑时里程计正是在骗人的那一个，不能拿它验自己。"""
         prev, self._scan_prev = self._scan_prev, msg
-        if self.status != RUNNING or (self.action or {}).get('kind') != 'back':
+        if self.status != RUNNING or (self.action or {}).get('kind') not in ('back', 'go', 'probe'):
             return
         if prev is None or self.monitor is None:
             return
         try:
             fit = ranges_mod.fit_translation(
-                {'ranges': list(prev.ranges), 'range_max': float(prev.range_max)},
-                {'ranges': list(msg.ranges), 'range_max': float(msg.range_max)})
+                {'ranges': list(prev.ranges),
+                 'angle_min': float(prev.angle_min),
+                 'angle_increment': float(prev.angle_increment),
+                 'range_max': float(prev.range_max)},
+                {'ranges': list(msg.ranges),
+                 'angle_min': float(msg.angle_min),
+                 'angle_increment': float(msg.angle_increment),
+                 'range_max': float(msg.range_max)})
         except Exception as exc:                       # noqa: BLE001
             self.get_logger().warn('位移测量失败：%s' % exc)
             return
@@ -239,16 +245,21 @@ class SlipExecutor(Node):
         kind = act.get('kind')
         if not kind:
             return
+        if kind == 'abort':
+            self.get_logger().warn('上层要求放弃：%s' % act.get('why'))
+            if self.status == RUNNING:
+                self._stop()
+                self.status = IDLE
+                self.action = None
+                self.monitor = None
+            if self._inflate_saved:
+                self._restore_inflate()      # 别把膨胀半径留在改过的值上
+            self._report(act, ok=True, moved=0.0, why='abort 已收到')
+            return
         if self.status == RUNNING:
             # 上一次还没做完：先停住再报失败，让上层知道没执行
             self.get_logger().warn('上一次动作未完成，忽略新动作 %s' % kind)
             self._report(act, ok=False, moved=0.0, why='上一次动作还在执行')
-            return
-        if kind == 'abort':
-            self.get_logger().warn('上层要求放弃：%s' % act.get('why'))
-            if self._inflate_saved:
-                self._restore_inflate()      # 别把膨胀半径留在改过的值上
-            self._report(act, ok=True, moved=0.0, why='abort 已收到')
             return
         self._start(act)
 
@@ -314,7 +325,8 @@ class SlipExecutor(Node):
         self._expected_lin = None
         self._foreign = None
         self.measure = self._measure_default     # 上一个动作可能降级过，重置
-        if self.measure == 'odom' and self.pose is not None:
+        if self.measure == 'odom' and self.pose is not None \
+                and ((self.action or {}).get('kind') != 'escape' or self._imu_last is None):
             self.monitor.update(*self.pose)
         self.get_logger().warn('执行动作 %s：目标 %.2f（量法 %s，%s）'
                                % (kind, monitor.target, self.measure,
@@ -345,7 +357,8 @@ class SlipExecutor(Node):
                 self._stop()
             return
 
-        if self.measure == 'odom' and self.pose is not None:
+        if self.measure == 'odom' and self.pose is not None \
+                and ((self.action or {}).get('kind') != 'escape' or self._imu_last is None):
             self.monitor.update(*self.pose)
 
         if self.monitor.done():
@@ -368,7 +381,9 @@ class SlipExecutor(Node):
 
         # 激光测不出来（视野太窄、贴墙、ICP 失败）时退回里程计：
         # 少一次精确验收，也好过永远判"没动"然后不后退
-        if self.measure == 'scan' and self._scan_used == 0 and self._odom_travel > 0.02 \
+        # probe 必须靠激光确认真的往前走了，绝不能退回里程计自欺
+        if (self.action or {}).get('kind') in ('back', 'go') \
+                and self.measure == 'scan' and self._scan_used == 0 and self._odom_travel > 0.02 \
                 and now - self.started_at > 1.0:
             self.get_logger().warn('激光这一窗没量到位移，改用里程计验收（结果仅供参考）')
             self.measure = 'odom'
@@ -604,6 +619,7 @@ class SlipExecutor(Node):
         if signed is not None:
             payload['odom_signed'] = round(float(signed), 4)
         payload['scan_frames'] = int(scan_used)
+        payload['scan_used'] = bool(scan_used > 0)
         payload['scan_dropped'] = int(scan_drop)
         payload['scan_quality'] = round(float(quality), 3)
         msg = String()

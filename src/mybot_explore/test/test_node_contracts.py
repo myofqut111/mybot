@@ -177,3 +177,51 @@ class KeepoutThresholdTest(unittest.TestCase):
         self.assertIn("self._pose()", body)
         self.assertNotIn("pose = self._pose\n", body)
 
+
+class SpinAndLifecycleContractTest(unittest.TestCase):
+    """Spin 相对角、取消转圈/在途目标、重启清标志、pose 为 None 防护。"""
+
+    def test_spin_target_yaw_is_relative(self):
+        src = _read()
+        body = src.split("def _spin_step(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("goal.target_yaw = float(self._spin_delta)", body)
+        self.assertNotIn("_wrap_angle(", body)
+
+    def test_cancel_goal_also_cancels_spin_and_pending_goal(self):
+        src = _read()
+        body = src.split("def _cancel_goal(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._spin_handle", body)
+        self.assertIn("self._spin_left = 0", body)
+        self.assertIn("self._cancel_pending_goal = True", body)
+
+    def test_on_slip_state_resets_explorer_on_pause(self):
+        src = _read()
+        body = src.split("def _on_slip_state(self, msg):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._explorer.on_slip_paused(", body)
+
+    def test_on_start_resets_done_and_save_flags(self):
+        src = _read()
+        body = src.split("def _on_start(self, request, response):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._done_logged = False", body)
+        self.assertIn("self._saved_once = False", body)
+
+    def test_on_map_restamps_walls_and_poses_guarded(self):
+        src = _read()
+        map_body = src.split("def _on_map(self, msg):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._stamp_wall_into(self._grid, segment)", map_body)
+        blk_body = src.split("def _on_blocked(self, now, pose, result):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("if pose is None:", blk_body)
+        slip_body = src.split("def _on_slip_confirmed(self, now, pose, result):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("if pose is None:", slip_body)
+
+    def test_no_handle_id_leak_and_nav_epoch_guards_inflight_goals(self):
+        src = _read()
+        resp_body = src.split("def _on_goal_response(self, future, epoch=None):", 1)[1].split("\n    def ", 1)[0]
+        self.assertNotIn("_slip_cancelled_handles.add", resp_body)
+        self.assertIn("self._nav_epoch", resp_body)
+        spin_resp = src.split("def _on_spin_response(self, future, epoch=None):", 1)[1].split("\n    def ", 1)[0]
+        self.assertNotIn("_slip_cancelled_handles.add", spin_resp)
+        start_body = src.split("def _on_start(self, request, response):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self._nav_epoch += 1", start_body)
+        self.assertIn("self._cancel_pending_goal = bool(self._pending_goal)", start_body)
+

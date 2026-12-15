@@ -96,15 +96,20 @@ class OdomAnchor:
         self._last_raw = None
 
     # ---- 位姿整形 -------------------------------------------------------
+    def _apply_unfrozen(self, raw):
+        x, y, yaw = raw
+        tx, ty, oyaw = self.offset
+        c = math.cos(oyaw)
+        s = math.sin(oyaw)
+        return (c * x - s * y + tx, s * x + c * y + ty, _wrap(yaw + oyaw))
+
     def apply(self, raw):
         """原始位姿 → 对外位姿。冻结时忽略输入，直接返回冻结位姿。"""
         if raw is None:
             return None
         if self.frozen:
             return self.frozen_pose
-        x, y, yaw = raw
-        ox, oy, oyaw = self.offset
-        return (x + ox, y + oy, _wrap(yaw + oyaw))
+        return self._apply_unfrozen(raw)
 
     # ---- 状态切换 -------------------------------------------------------
     def freeze(self, raw=None):
@@ -119,7 +124,7 @@ class OdomAnchor:
         return self.frozen_pose
 
     def resume(self, raw=None):
-        """退出冻结并重锚：让 发布 == 冻结位姿（此刻它等于"车真实位置"）。"""
+        """退出冻结并重锚：按二维刚体变换让 发布 == 冻结位姿。"""
         if raw is not None:
             self._last_raw = raw
         if not self.frozen:
@@ -132,8 +137,12 @@ class OdomAnchor:
         target = self.frozen_pose
         fx, fy, fyaw = target
         rx, ry, ryaw = raw
-        self.discarded_m += math.hypot(rx - fx, ry - fy)
-        self.offset = (fx - rx, fy - ry, _wrap(fyaw - ryaw))
+        prev_out = self._apply_unfrozen(raw)
+        self.discarded_m += math.hypot(prev_out[0] - fx, prev_out[1] - fy)
+        oyaw = _wrap(fyaw - ryaw)
+        c = math.cos(oyaw)
+        s = math.sin(oyaw)
+        self.offset = (fx - (c * rx - s * ry), fy - (s * rx + c * ry), oyaw)
         self.frozen = False
         self.resumes += 1
         self.frozen_pose = None

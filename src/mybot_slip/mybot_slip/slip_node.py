@@ -463,11 +463,13 @@ class SlipNode(Node):
         # 之前 FAILED 时冻结不释放，人看到的就是"复位了还是冻结"，只能重启。
         self._freeze_lock = False
         self._refit_fails = 0
+        realigning = False
         if self.odom_guard is not None and self.odom_guard.frozen:
             # 人工复位前先尝试把位姿拉回真实值（可能人把车搬到别处了）。
             # 成功：交给 _finish_realign 在 /set_pose 应答后解冻；
             # 失败：接受当前位姿当新基准，但写图保持暂停，等重观测复检。
-            if not self._refit_pose():
+            realigning = bool(self._refit_pose())
+            if not realigning:
                 self.odom_guard.set_frozen(False, 0.0)   # 不扣：直接接受当前位姿
                 self.odom_guard.keep_current()
                 self.trusted.note_release()
@@ -483,12 +485,19 @@ class SlipNode(Node):
             self._clear_costmaps(quiet=True)
         self._freeze_since = None
         self._freeze_timeout_warned = False
-        ok = self.machine.request_reset(time.monotonic())
+        self._frozen_prev = False
+        self._frozen_snap = None
+        if not realigning:
+            self._pending_realign = None
+            self._realign_deadline = 0.0
+            self._set_pose_done = None
+        ok = self.machine.request_reset(self._now())
+        hold_s = float(self.machine.p.get('reset_hold_s', 2.0))
+        cool_s = float(self.machine.p.get('recovery_cooldown_s', 5.0))
         self.get_logger().info(
             '收到复位请求：%s（已解冻位姿；静止 %.1f s + 冷却 %.1f s 后生效）'
             % ('已受理' if ok else '当前不是 FAILED，仍已解冻位姿',
-               float(self.p('reset_hold_s')),
-               float(self.machine.p('recovery_cooldown_s'))))
+               hold_s, cool_s))
         return response
 
     def _on_scan_match(self, msg):
@@ -873,8 +882,10 @@ class SlipNode(Node):
             self._update_laser_gate(now)
             pose_ok = self._pose_seen or not self.map_gate_pose_wait
             # 重锚渐变期间（以及刚跳完的 1 s 内）位姿本身在动，这时的帧写进地图就是拖尾
-            reanchor_ok = not (self.odom_guard.ramping
-                               or self.odom_guard.recent_jump(1.0))
+            reanchor_ok = True
+            if self.odom_guard is not None:
+                reanchor_ok = not (self.odom_guard.ramping
+                                   or self.odom_guard.recent_jump(1.0))
             # v2 §1：写不写图只看 L2 的可信状态，门控里不再拿轮速和激光做比较
             # （激光一致性只作为诊断计数保留，见 _update_laser_gate）。
             # 重配准挂起（等 /set_pose 应答）期间也不许写图：
@@ -914,8 +925,13 @@ class SlipNode(Node):
             kind = action.get('action')
             if kind in ('back', 'escape', 'go', 'probe'):
                 self.metrics['admission_try'] += 1
+                verdict_for_adm = verdict
+                if kind == 'probe' and not (verdict or {}).get('type'):
+                    verdict_for_adm = dict(
+                        verdict or {},
+                        type=action.get('type') or self.machine.type or 'LINEAR_SLIP')
                 ok, why = self.trusted_mod.check_admission(
-                    verdict, state=tstate,
+                    verdict_for_adm, state=tstate,
                     scan_ok=self._scan_fresh(now),
                     imu_ok=not win.get('imu_stale'),
                     tilt_deg=float(self._imu_tilt or 0.0),
@@ -1067,6 +1083,8 @@ class SlipNode(Node):
                 # 情况 A：S1 窗内的错位移已经进了位姿链，进冻结这一拍当场拉回。
                 # 拉回后 _frozen_snap 从 now 起算，避免解冻时二次扣除。
                 self._pull_back_on_freeze()
+                # 注意：realign_to 会把 _freeze_raw 置 None，set_frozen(True) 必须在回拉之后
+                self.odom_guard.set_frozen(True)
             elif not severe and self._frozen_prev:
                 self._frozen_prev = False
                 snap = self._frozen_snap
@@ -1445,10 +1463,17 @@ class SlipNode(Node):
             if not quiet:
                 self.get_logger().warn('清代价地图不可用：%s' % exc)
             return
+        cache = getattr(self, '_costmap_clients', None)
+        if cache is None:
+            cache = {}
+            self._costmap_clients = cache
         for name in ('local_costmap', 'global_costmap'):
             srv = '/%s/clear_entirely_%s' % (name, name)
             try:
-                client = self.create_client(ClearEntireCostmap, srv)
+                client = cache.get(srv)
+                if client is None:
+                    client = self.create_client(ClearEntireCostmap, srv)
+                    cache[srv] = client
                 if not client.service_is_ready():
                     if not quiet:
                         self.get_logger().warn('%s 不在（跳过清理）' % srv)
@@ -1467,7 +1492,10 @@ class SlipNode(Node):
         except Exception:                             # noqa: BLE001
             return
         try:
-            client = self.create_client(Empty, '/reinitialize_global_localization')
+            client = getattr(self, '_relocalize_client', None)
+            if client is None:
+                client = self.create_client(Empty, '/reinitialize_global_localization')
+                self._relocalize_client = client
             if not client.service_is_ready():
                 self.get_logger().warn(
                     '全局重定位服务不在（slam 模式正常），只清了代价地图')
@@ -1607,10 +1635,11 @@ class SlipNode(Node):
             'kind': action.get('action'),
             'distance': action.get('distance'),
             'yaw': action.get('yaw'),
+            'yaw_rate': action.get('yaw_rate'),
             'speed': action.get('speed'),
             'timeout_s': action.get('timeout_s'),
             'type': action.get('type'),
-            'why': action.get('reason'),
+            'why': action.get('reason') or action.get('why'),
         }
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False, default=float)
@@ -1629,11 +1658,12 @@ class SlipNode(Node):
         self.get_logger().warn(
             '后退顶死保护期内（还剩 %.0f s）：不再后退，停车上报'
             % (self._back_blocked_until - now))
-        stop_act = {'action': 'stop', 'why': '后退顶死，停车上报'}
+        stop_act = {'action': 'stop', 'why': '后退顶死，停车上报', 'reason': '后退顶死，停车上报'}
         # 状态机里也得一并改成 stop：否则 1 s 后收到 ok=True/moved=0 的 stop 回执，
         # on_action_done 仍按 "pending_action=back 且位移不足" 处理，
         # 会再排一个 escape/inflate。
         self.machine.pending_action = dict(stop_act)
+        self.machine.last_action = dict(stop_act)
         return stop_act
 
     def _on_report(self, msg):
@@ -1652,16 +1682,28 @@ class SlipNode(Node):
         if rep.get('blocked') and rep.get('kind') == 'back':
             # §9.4 后方不安全：不许后退，改成原地转向脱困（同一次恢复机会）
             self.get_logger().warn('后方不放行，改为原地转向脱困')
-            self.machine.pending_action = {
+            esc_act = {
                 'action': 'escape',
                 'yaw': float(self.machine.p['escape_yaw_rad']),
                 'speed': float(self.machine.p['escape_speed']),
                 'timeout_s': 6.0,
+                'then': 'slow_go',
+                'type': self.machine.type,
+                'reason': '后方 0.30 m 内有障碍，改原地转向',
                 'why': '后方 0.30 m 内有障碍，改原地转向',
             }
-            self.machine.last_action = 'escape'
+            self.machine.pending_action = esc_act
+            self.machine.last_action = dict(esc_act)
+            self.machine.action_deadline = now + max(
+                float(esc_act['timeout_s']), float(self.machine.p['action_timeout_s']))
+            self._pending_dispatch = dict(esc_act)
             return
-        self.machine.on_action_done(now, ok, moved=moved)
+        done_act = self.machine.on_action_done(now, ok, moved=moved)
+        if isinstance(done_act, dict):
+            if done_act.get('action') == 'abort':
+                self._on_failed(now, done_act)
+            elif done_act.get('action') == 'replan':
+                self._cancel_nav_goal()
         target_dist = abs(float((getattr(self, '_last_action', None) or {}).get('distance') or 0.0))
         limit = max(self._back_min_move, 0.5 * target_dist)
         if (not ok and rep.get('kind') == 'back'
@@ -1675,9 +1717,10 @@ class SlipNode(Node):
         # 用执行器**实测**的位移把守卫锚点往前推——真实位移补进位姿，原始里程计
         # 仍然不采信。失败则不动基准，交给解冻时的重配准/净位移封顶兜底。
         kind = rep.get('kind')
+        scan_used = bool(rep.get('scan_used') or rep.get('scan_frames'))
         if (ok and self._frozen_prev and self.odom_guard is not None
                 and kind in ('back', 'go', 'probe') and moved
-                and int(rep.get('scan_used') or 0) > 0):
+                and scan_used):
             dist = float(moved)
             dx = -dist if kind == 'back' else dist
             self.odom_guard.advance_body(dx)
