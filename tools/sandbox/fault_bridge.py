@@ -62,6 +62,7 @@ def format_fault_stats(active, counts, ts=None):
                 "recv": int(vals[0]),
                 "sent": int(vals[1]),
                 "dropped": int(vals[2]),
+                "delayed": int(vals[3]) if len(vals) >= 4 else 0,
             }
     return {
         "ts": round(float(time.time() if ts is None else ts), 3),
@@ -98,6 +99,12 @@ class Ctx:
         self.current_key = ""
         self.pending = []           # [(due_ts, topic_key, msg)]
         self._max_pending = max(1, int(max_pending))
+        self.last_delayed = False
+        self.overflow_dropped = 0
+
+    def reset_call_flags(self):
+        self.last_delayed = False
+        self.overflow_dropped = 0
 
     def random(self):
         return random.random()
@@ -108,8 +115,10 @@ class Ctx:
         if len(self.pending) >= self._max_pending:
             idx = next((i for i, item in enumerate(self.pending) if item[1] == self.current_key), 0)
             self.pending.pop(idx)
+            self.overflow_dropped += 1
         self.pending.append((time.time() + seconds, self.current_key, msg))
-        return None                 # 现在不发，到点了由桥统一发
+        self.last_delayed = True
+        return None                 # 现在不发，到点了由桥统一发（计入 delayed，不计入 dropped）
 
     def due(self, now):
         ready, keep = [], []
@@ -147,11 +156,11 @@ class FaultBridge(Node):
         self._last_rx = {}          # topic_key -> ts
         self._warned = set()
         self._err_warn_at = {}      # fault_name -> last warn ts
-        self._counts = {}           # topic_key -> [recv, sent, dropped]
+        self._counts = {}           # topic_key -> [recv, sent, dropped, delayed]
         self._stats_pub = self.create_publisher(String, "/sim/fault_stats", 10) if String is not None else None
 
         self._reload(force=True)
-        self.create_timer(0.05, self._flush)
+        self.create_timer(0.01, self._flush)
         self.create_timer(1.0, self._watch)
         self.create_timer(0.5, self._publish_stats)
         self.create_timer(self._guard_s, self._guard)
@@ -237,7 +246,7 @@ class FaultBridge(Node):
             self._subs[key] = self.create_subscription(
                 msg_cls, topic, lambda msg, k=key: self._on_raw(k, msg), 10)
             self._topics[key] = topic
-            self._counts[key] = [0, 0, 0]
+            self._counts[key] = [0, 0, 0, 0]
             self.get_logger().info("管线：%s -> %s（%s）"
                                    % (topic, out, msg_cls.__name__))
 
@@ -262,6 +271,7 @@ class FaultBridge(Node):
             args = dict(getattr(module, "ARGS", {}) or {})
             args.update(self._active.get(name) or {})
             self._ctx.current_key = key
+            self._ctx.reset_call_flags()
             try:
                 out = module.inject(out, args, self._ctx)
                 self._err_warn_at.pop(name, None)
@@ -271,8 +281,13 @@ class FaultBridge(Node):
                     self._err_warn_at[name] = now
                     self.get_logger().warn("故障 %s 执行出错（本次直通）：%s" % (name, error))
                 out = msg
+            if self._ctx.overflow_dropped:
+                self._counts[key][2] += self._ctx.overflow_dropped
             if out is None:
-                self._counts[key][2] += 1
+                if self._ctx.last_delayed:
+                    self._counts[key][3] += 1
+                else:
+                    self._counts[key][2] += 1
                 return
         self._publish(key, out)
 
@@ -313,8 +328,10 @@ class FaultBridge(Node):
             if now - last > 2 * self._guard_s and key not in self._warned:
                 self._warned.add(key)
                 self.get_logger().warn(format_missing_raw_warning(raw_topic))
-        for key, (recv, sent, dropped) in self._counts.items():
-            self.get_logger().debug("%s 收 %d 发 %d 丢 %d" % (key, recv, sent, dropped))
+        for key, vals in self._counts.items():
+            recv, sent, dropped = vals[0], vals[1], vals[2]
+            delayed = vals[3] if len(vals) >= 4 else 0
+            self.get_logger().debug("%s 收 %d 发 %d 丢 %d 延 %d" % (key, recv, sent, dropped, delayed))
 
     def _publish_stats(self):
         if self._stats_pub is None or String is None:

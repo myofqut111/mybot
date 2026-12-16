@@ -362,10 +362,25 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
 
     def test_format_fault_stats_json(self):
         parsed = fault_bridge.format_fault_stats(
-            {"drop": {"rate": 0.3}}, {"/scan": [10, 7, 3]}, ts=12.5)
+            {"drop": {"rate": 0.3}}, {"/scan": [10, 7, 3, 2]}, ts=12.5)
         self.assertEqual(parsed["ts"], 12.5)
         self.assertEqual(parsed["active"], {"drop": {"rate": 0.3}})
-        self.assertEqual(parsed["counts"]["/scan"], {"recv": 10, "sent": 7, "dropped": 3})
+        self.assertEqual(parsed["counts"]["/scan"], {"recv": 10, "sent": 7, "dropped": 3, "delayed": 2})
+
+        # 纯延迟不应计入 dropped，仅在队列满溢出时才计入 overflow_dropped
+        ctx = fault_bridge.Ctx(max_pending=2)
+        ctx.current_key = "scan_raw"
+        ctx.reset_call_flags()
+        self.assertIsNone(ctx.delay("m1", 0.05))
+        self.assertTrue(ctx.last_delayed)
+        self.assertEqual(ctx.overflow_dropped, 0)
+        ctx.reset_call_flags()
+        self.assertIsNone(ctx.delay("m2", 0.05))
+        self.assertEqual(ctx.overflow_dropped, 0)
+        ctx.reset_call_flags()
+        self.assertIsNone(ctx.delay("m3", 0.05))
+        self.assertTrue(ctx.last_delayed)
+        self.assertEqual(ctx.overflow_dropped, 1)
 
     def test_new_field_fault_modules(self):
         root = self._patch_simcore_root(self._mk_root())
