@@ -280,7 +280,13 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
         simcore.write_templates()
         mods, errs = fault_bridge.load_fault_modules(os.path.join(root, "faults"))
         self.assertEqual(errs, {})
-        self.assertEqual(sorted(mods.keys()), ["delay", "drop", "noise", "spike"])
+        self.assertEqual(
+            sorted(mods.keys()),
+            [
+                "blind_sector", "delay", "drop", "ghost_obstacle", "noise",
+                "odom_drift", "odom_drop", "odom_freeze", "scan_stamp_drift", "spike",
+            ],
+        )
 
         ctx = fault_bridge.Ctx(max_pending=3)
         ctx.current_key = "odom_raw"
@@ -328,6 +334,69 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
         self.assertEqual(parsed["ts"], 12.5)
         self.assertEqual(parsed["active"], {"drop": {"rate": 0.3}})
         self.assertEqual(parsed["counts"]["/scan"], {"recv": 10, "sent": 7, "dropped": 3})
+
+    def test_new_field_fault_modules(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        simcore.write_templates()
+        ctx = fault_bridge.Ctx()
+
+        # 1. blind_sector: 前方扇区被置 inf
+        blind = self._load_template_module(root, "faults/blind_sector.py")
+        scan = types.SimpleNamespace(
+            angle_min=-math.pi, angle_increment=math.radians(10.0),
+            ranges=[3.0] * 36,
+        )
+        out = blind.inject(scan, {"start_deg": -20.0, "width_deg": 40.0}, ctx)
+        self.assertTrue(any(math.isinf(r) for r in out.ranges))
+        self.assertTrue(any(math.isfinite(r) for r in out.ranges))
+
+        # 2. ghost_obstacle: 车前凭空出现近距假墙
+        ghost = self._load_template_module(root, "faults/ghost_obstacle.py")
+        scan2 = types.SimpleNamespace(
+            angle_min=-math.pi, angle_increment=math.radians(10.0),
+            ranges=[5.0] * 36,
+        )
+        out2 = ghost.inject(scan2, {"dist_m": 0.8, "center_deg": 0.0, "width_deg": 20.0}, ctx)
+        self.assertIn(0.8, out2.ranges)
+
+        # 3. scan_stamp_drift: 时间戳回拨 offset_s
+        drift_t = self._load_template_module(root, "faults/scan_stamp_drift.py")
+        stamp = types.SimpleNamespace(sec=100, nanosec=500000000)
+        smsg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp))
+        drift_t.inject(smsg, {"offset_s": 1.25}, ctx)
+        self.assertEqual(stamp.sec, 99)
+        self.assertEqual(stamp.nanosec, 250000000)
+
+        # 4. odom_drift: 放大量程并叠加漂移
+        odrift = self._load_template_module(root, "faults/odom_drift.py")
+
+        def _odom(x, y, vx=0.2):
+            return types.SimpleNamespace(
+                pose=types.SimpleNamespace(pose=types.SimpleNamespace(
+                    position=types.SimpleNamespace(x=x, y=y),
+                    orientation=types.SimpleNamespace(z=0.0, w=1.0),
+                )),
+                twist=types.SimpleNamespace(twist=types.SimpleNamespace(
+                    linear=types.SimpleNamespace(x=vx),
+                    angular=types.SimpleNamespace(z=0.0),
+                )),
+            )
+
+        odrift.inject(_odom(0.0, 0.0), {"scale": 1.5, "yaw_bias": 0.0}, ctx)
+        om2 = odrift.inject(_odom(1.0, 0.0), {"scale": 1.5, "yaw_bias": 0.0}, ctx)
+        self.assertAlmostEqual(om2.pose.pose.position.x, 1.5, places=3)
+
+        # 5. odom_freeze: 冻结期内位姿定格、速度清零
+        ofreeze = self._load_template_module(root, "faults/odom_freeze.py")
+        m_a = ofreeze.inject(_odom(1.0, 2.0, vx=0.3), {"freeze_s": 5.0, "period_s": 10.0}, ctx)
+        m_b = ofreeze.inject(_odom(2.0, 3.0, vx=0.3), {"freeze_s": 5.0, "period_s": 10.0}, ctx)
+        self.assertAlmostEqual(m_b.pose.pose.position.x, 1.0, places=3)
+        self.assertAlmostEqual(m_b.twist.twist.linear.x, 0.0, places=3)
+
+        # 6. odom_drop: rate=1.0 必丢帧
+        odrop = self._load_template_module(root, "faults/odom_drop.py")
+        self.assertIsNone(odrop.inject(_odom(0.0, 0.0), {"rate": 1.0, "cut_s": 0.0}, ctx))
 
 
 class BenchTest(unittest.TestCase):

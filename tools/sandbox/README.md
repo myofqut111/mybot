@@ -64,12 +64,20 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 注意：判据 `r_high = 0.60`、`r_low = 0.36`。`slip_ratio` 0.35 对应滑移率
 0.35，低于确认门槛，判据**不会**触发；沙盒场景用 0.8。
 
-## 故障模板（`faults/*.py`）
+## 故障模板（`faults/*.py`，共 10 类）
 
-- `drop.py`：支持概率丢帧 `rate` 与持续切断 `cut_s`（`rate <= 0` 时按 `cut_s` 周期切断）。
-- `noise.py`：给 `LaserScan.ranges`（跳过 `inf/nan` 并钳位到 `[range_min, range_max]`）或位姿加高斯噪声。
-- `spike.py`：按概率把单束激光或速度/位置打到离谱值 `spike`。
-- `delay.py`：延迟 `delay_s` 秒后再放行（有界队列防爆内存）。
+- **雷达 `/scan_raw` 类（7 种）**：
+  - `drop.py`（丢帧/断流）：支持概率丢帧 `rate` 与持续切断 `cut_s`（`rate <= 0` 时按 `cut_s` 周期切断）。
+  - `noise.py`（加噪）：给 `LaserScan.ranges`（跳过 `inf/nan` 并钳位到 `[range_min, range_max]`）加高斯噪声。
+  - `spike.py`（尖刺）：按概率把单束激光打到离谱值 `spike`。
+  - `delay.py`（延迟）：延迟 `delay_s` 秒后再放行（有界队列防爆内存）。
+  - `blind_sector.py`（雷达盲区）：把 `[start_deg, start_deg + width_deg]` 扇区置 `inf`，模拟遮挡/污渍/玻璃透射。
+  - `ghost_obstacle.py`（鬼影障碍）：在车前 `center_deg ± width_deg/2` 凭空造出 `dist_m` 近距假墙，模拟反光/误检。
+  - `scan_stamp_drift.py`（雷达时钟偏）：把 `/scan` 时间戳回拨 `offset_s` 秒，模拟未同步 NTP 触发 TF 外推/时间戳滞后告警。
+- **里程计 `/odom_raw` 类（3 种，全场景已接入 `/odom_raw -> /odom`）**：
+  - `odom_drift.py`（里程计偏漂）：放大位移比例 `scale` 并叠加偏航偏差 `yaw_bias`，模拟轮径误差/单侧打滑。
+  - `odom_freeze.py`（编码器卡死）：每 `period_s` 秒冻结 `freeze_s` 秒位姿并把速度清零，模拟编码器掉线/MCU 卡顿。
+  - `odom_drop.py`（里程计丢帧）：按概率或持续切断丢弃 `/odom`，模拟串口/CAN 通信抖动。
 
 ## 故障复位与 A/B 对照（GUI）
 

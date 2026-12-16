@@ -329,9 +329,26 @@ class SandboxApp(tk.Tk):
         tk.Button(head, text="清空故障", command=self.on_clear_faults,
                   bg=GREY_BTN, fg=INK, relief="flat", font=FONT_S,
                   padx=8, pady=2, cursor="hand2").pack(side="right")
-        self.fault_box = tk.Frame(card, bg=PANEL)
-        self.fault_box.pack(side="top", fill="x", padx=12, pady=(0, 8))
-        tk.Label(card, text="勾选即时生效；「无故障重跑」可一键清空故障并从初始地图重跑对照",
+        self.fault_wrap = tk.Frame(card, bg=PANEL)
+        self.fault_wrap.pack(side="top", fill="both", expand=True, padx=12, pady=(0, 6))
+        self.fault_canvas = tk.Canvas(self.fault_wrap, bg=PANEL, highlightthickness=0, height=165)
+        f_scroll = tk.Scrollbar(self.fault_wrap, orient="vertical", command=self.fault_canvas.yview)
+        self.fault_canvas.configure(yscrollcommand=f_scroll.set)
+        self.fault_canvas.pack(side="left", fill="both", expand=True)
+        f_scroll.pack(side="right", fill="y")
+        self.fault_box = tk.Frame(self.fault_canvas, bg=PANEL)
+        self._fault_win = self.fault_canvas.create_window((0, 0), window=self.fault_box, anchor="nw")
+        self.fault_box.bind(
+            "<Configure>",
+            lambda e: self.fault_canvas.configure(scrollregion=self.fault_canvas.bbox("all")))
+        self.fault_canvas.bind(
+            "<Configure>",
+            lambda e: self.fault_canvas.itemconfigure(self._fault_win, width=e.width))
+        for w in (self.fault_canvas, self.fault_box):
+            w.bind("<MouseWheel>", lambda e: self.fault_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+            w.bind("<Button-4>", lambda e: self.fault_canvas.yview_scroll(-1, "units"))
+            w.bind("<Button-5>", lambda e: self.fault_canvas.yview_scroll(1, "units"))
+        tk.Label(card, text="勾选即时生效（滚轮翻页）；「无故障重跑」可一键清空故障重跑对照",
                  bg=PANEL, fg=DIM, font=FONT_S, anchor="w").pack(
                      side="top", fill="x", padx=12, pady=(0, 10))
 

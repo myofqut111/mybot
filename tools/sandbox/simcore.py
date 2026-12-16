@@ -363,7 +363,7 @@ BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.p
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
 PARAM_ARGS=()
-MOCK_REMAPS=(-r /scan:=/scan_raw)
+MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
@@ -400,7 +400,7 @@ BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.p
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
 PARAM_ARGS=()
-MOCK_REMAPS=(-r /scan:=/scan_raw)
+MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
@@ -440,7 +440,7 @@ EXTRA_ARGS=()
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /map:=/mock/map \\
   -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
   -p publish_costmaps:=false -p publish_amcl:=false &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
@@ -466,7 +466,7 @@ EXTRA_ARGS=()
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /map:=/mock/map \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /map:=/mock/map \\
   -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
   -p publish_costmaps:=false -p publish_amcl:=false \\
   -p slip_ratio:=0.8 -p slip_after_s:=15.0 -p slip_until_s:=45.0 &
@@ -491,7 +491,7 @@ elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
   source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
 fi
 BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw \\
   -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
@@ -597,6 +597,182 @@ ARGS = {"delay_s": 3.0}
 
 def inject(msg, args, ctx):
     return ctx.delay(msg, float(args.get("delay_s", 0.0)))
+''',
+    "faults/blind_sector.py": '''"""盲区：模拟雷达支架/污渍/玻璃遮挡一个角度扇区"""
+import math
+
+LABEL = "雷达盲区"
+TOPIC = "/scan_raw"
+ARGS = {"start_deg": -30.0, "width_deg": 60.0}
+
+
+def inject(msg, args, ctx):
+    if not hasattr(msg, "ranges") or not len(msg.ranges):
+        return msg
+    start = math.radians(float(args.get("start_deg", -30.0)))
+    width = abs(math.radians(float(args.get("width_deg", 60.0))))
+    a_min = float(getattr(msg, "angle_min", -math.pi))
+    a_inc = float(getattr(msg, "angle_increment", 0.0))
+    if a_inc <= 0.0:
+        return msg
+    out = list(msg.ranges)
+    for i in range(len(out)):
+        ang = a_min + i * a_inc
+        diff = (ang - start + math.pi) % (2.0 * math.pi) - math.pi
+        if 0.0 <= diff <= width or (diff < 0.0 and diff + 2.0 * math.pi <= width):
+            out[i] = float("inf")
+    msg.ranges = out
+    return msg
+''',
+    "faults/ghost_obstacle.py": '''"""鬼影障碍：模拟反光/误检在车前造出一堵假墙"""
+import math
+
+LABEL = "鬼影障碍"
+TOPIC = "/scan_raw"
+ARGS = {"dist_m": 0.9, "center_deg": 0.0, "width_deg": 18.0}
+
+
+def inject(msg, args, ctx):
+    if not hasattr(msg, "ranges") or not len(msg.ranges):
+        return msg
+    dist = max(0.12, float(args.get("dist_m", 0.9)))
+    center = math.radians(float(args.get("center_deg", 0.0)))
+    half = abs(math.radians(float(args.get("width_deg", 18.0)))) * 0.5
+    a_min = float(getattr(msg, "angle_min", -math.pi))
+    a_inc = float(getattr(msg, "angle_increment", 0.0))
+    if a_inc <= 0.0:
+        return msg
+    out = list(msg.ranges)
+    for i in range(len(out)):
+        ang = a_min + i * a_inc
+        diff = abs((ang - center + math.pi) % (2.0 * math.pi) - math.pi)
+        if diff <= half:
+            cur = out[i]
+            if not math.isfinite(cur) or cur > dist:
+                out[i] = dist
+    msg.ranges = out
+    return msg
+''',
+    "faults/scan_stamp_drift.py": '''"""时钟偏移：模拟雷达与上位机时间不同步（触发 TF 外推失败/时间戳滞后）"""
+LABEL = "雷达时钟偏"
+TOPIC = "/scan_raw"
+ARGS = {"offset_s": 1.2}
+
+
+def inject(msg, args, ctx):
+    offset = float(args.get("offset_s", 1.2))
+    stamp = getattr(getattr(msg, "header", None), "stamp", None)
+    if stamp is None or offset == 0.0:
+        return msg
+    total_ns = int(stamp.sec) * 1000000000 + int(stamp.nanosec) - int(offset * 1e9)
+    if total_ns < 0:
+        total_ns = 0
+    stamp.sec = int(total_ns // 1000000000)
+    stamp.nanosec = int(total_ns % 1000000000)
+    return msg
+''',
+    "faults/odom_drift.py": '''"""里程计偏漂：模拟轮径标定偏差/单侧打滑导致 odom 位移放大与偏航漂移"""
+import math
+
+LABEL = "里程计偏漂"
+TOPIC = "/odom_raw"
+ARGS = {"scale": 1.35, "yaw_bias": 0.08}
+
+_prev_x = None
+_prev_y = None
+_acc_dx = 0.0
+_acc_dy = 0.0
+
+
+def inject(msg, args, ctx):
+    global _prev_x, _prev_y, _acc_dx, _acc_dy
+    if not (hasattr(msg, "pose") and hasattr(msg.pose, "pose")):
+        return msg
+    scale = float(args.get("scale", 1.35))
+    yaw_bias = float(args.get("yaw_bias", 0.08))
+    pos = msg.pose.pose.position
+    x, y = float(pos.x), float(pos.y)
+    if _prev_x is None:
+        _prev_x, _prev_y = x, y
+        return msg
+    dx = x - _prev_x
+    dy = y - _prev_y
+    _prev_x, _prev_y = x, y
+    step = math.hypot(dx, dy)
+    if step > 1e-6:
+        c, s = math.cos(yaw_bias), math.sin(yaw_bias)
+        rx = (dx * c - dy * s) * scale
+        ry = (dx * s + dy * c) * scale
+        _acc_dx += rx - dx
+        _acc_dy += ry - dy
+    pos.x = x + _acc_dx
+    pos.y = y + _acc_dy
+    if hasattr(msg, "twist") and hasattr(msg.twist, "twist"):
+        msg.twist.twist.linear.x = float(msg.twist.twist.linear.x) * scale
+    return msg
+''',
+    "faults/odom_freeze.py": '''"""编码器卡死：周期性定格 odom 位姿并把速度清零，模拟编码器掉线/MCU 卡顿"""
+import time
+
+LABEL = "编码器卡死"
+TOPIC = "/odom_raw"
+ARGS = {"freeze_s": 4.0, "period_s": 12.0}
+
+_start = None
+_frozen_pose = None
+
+
+def inject(msg, args, ctx):
+    global _start, _frozen_pose
+    if not (hasattr(msg, "pose") and hasattr(msg.pose, "pose")):
+        return msg
+    freeze_s = max(0.5, float(args.get("freeze_s", 4.0)))
+    period_s = max(freeze_s + 1.0, float(args.get("period_s", 12.0)))
+    now = time.monotonic()
+    if _start is None:
+        _start = now
+    phase = (now - _start) % period_s
+    pos = msg.pose.pose.position
+    ori = msg.pose.pose.orientation
+    if phase < freeze_s:
+        if _frozen_pose is None:
+            _frozen_pose = (pos.x, pos.y, ori.z, ori.w)
+        else:
+            pos.x, pos.y, ori.z, ori.w = _frozen_pose
+        if hasattr(msg, "twist") and hasattr(msg.twist, "twist"):
+            msg.twist.twist.linear.x = 0.0
+            msg.twist.twist.angular.z = 0.0
+    else:
+        _frozen_pose = None
+    return msg
+''',
+    "faults/odom_drop.py": '''"""里程计丢帧：按概率丢弃或整段切断 /odom，模拟串口/CAN 通信抖动"""
+import time
+
+LABEL = "里程计丢帧"
+TOPIC = "/odom_raw"
+ARGS = {"rate": 0.4, "cut_s": 0.0}
+
+_cut_until = 0.0
+_cooldown_until = 0.0
+
+
+def inject(msg, args, ctx):
+    global _cut_until, _cooldown_until
+    rate = float(args.get("rate", 0.4))
+    cut_s = float(args.get("cut_s", 0.0))
+    now = time.monotonic()
+    if cut_s > 0.0:
+        if now < _cut_until:
+            return None
+        if now >= _cooldown_until:
+            if rate <= 0.0 or ctx.random() < rate:
+                _cut_until = now + cut_s
+                _cooldown_until = _cut_until + max(cut_s, 1.0)
+                return None
+    if rate > 0.0 and ctx.random() < rate:
+        return None
+    return msg
 ''',
 }
 
