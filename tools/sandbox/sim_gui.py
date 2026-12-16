@@ -134,7 +134,7 @@ class SandboxApp(tk.Tk):
         self._compare_fault = None
         self._right_tab = "log"
         self._curve_mode = tk.StringVar(value="ate")
-        self._ab_duration = tk.StringVar(value="35")
+        self._ab_duration = tk.StringVar(value="120")
         self.running = False
         self._busy_task = False
         self._close_after_busy = False
@@ -412,10 +412,11 @@ class SandboxApp(tk.Tk):
                       cursor="hand2").pack(side="left", padx=(0, 5))
 
         tk.Label(ctrl, text="时长(s)", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(6, 2))
-        dur_menu = tk.OptionMenu(ctrl, self._ab_duration, "30", "35", "45", "60")
-        dur_menu.configure(bg=GREY_BTN, fg=INK, relief="flat", highlightthickness=0, font=FONT_S)
-        dur_menu["menu"].configure(bg=PANEL, fg=INK)
-        dur_menu.pack(side="left", padx=(0, 8))
+        dur_spin = tk.Spinbox(
+            ctrl, from_=30, to=900, increment=30, textvariable=self._ab_duration,
+            width=5, bg=GREY_BTN, fg=INK, buttonbackground=PANEL,
+            insertbackground=INK, relief="flat", highlightthickness=0, font=FONT_S)
+        dur_spin.pack(side="left", padx=(0, 8))
 
         tk.Radiobutton(ctrl, text="ATE(t)", value="ate", variable=self._curve_mode,
                        command=self._redraw_compare, bg=PANEL, fg=DIM,
@@ -1083,9 +1084,10 @@ class SandboxApp(tk.Tk):
             messagebox.showinfo("一键A/B对照", hint)
             return
         try:
-            seconds = max(10, int(self._ab_duration.get()))
+            seconds = max(15, min(900, int(float(self._ab_duration.get().strip()))))
         except ValueError:
-            seconds = 35
+            seconds = 120
+        self._ab_duration.set(str(seconds))
         base_out = self._compare_path("baseline")
         fault_out = self._compare_path("fault")
         state = simcore.load_state()
@@ -1301,7 +1303,7 @@ class SandboxApp(tk.Tk):
         items = [by_key[k] for k in wanted if k in by_key]
         if not items:
             return
-        pad_x, pad_top, pad_bot = 26, 30, 26
+        pad_x, pad_top, pad_bot = 26, 44, 26
         slot_w = max((w - 2 * pad_x) / float(len(items)), 60.0)
         bar_h_max = max(h - pad_top - pad_bot, 20.0)
         short_names = {

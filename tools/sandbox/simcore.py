@@ -382,7 +382,7 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
   -r __node:=explore_node \\
   "${PARAM_ARGS[@]}" \\
   -p drive:=true -p autostart:=true -p look_around:=false \\
-  -p max_duration_s:=120.0 -p save_map_dir:="$MYBOT_SIM_ROOT/data"
+  -p max_duration_s:=600.0 -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
     "scenarios/sim_explore_slip.sh": """#!/usr/bin/env bash
 # 场景：探索 + 打滑底盘（10~35 s 轮子多走 80%，验证探索打滑恢复）
@@ -420,7 +420,7 @@ exec ros2 run fishbot_explore explore_node --ros-args \\
   -r __node:=explore_node \\
   "${PARAM_ARGS[@]}" \\
   -p drive:=true -p autostart:=true -p look_around:=false -p slip_enabled:=true \\
-  -p max_duration_s:=90.0 -p slip_scan_change_ratio:=0.15 \\
+  -p max_duration_s:=600.0 -p slip_scan_change_ratio:=0.15 \\
   -p save_map_dir:="$MYBOT_SIM_ROOT/data"
 """,
     "scenarios/sim_mapping.sh": """#!/usr/bin/env bash
