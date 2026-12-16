@@ -432,6 +432,42 @@ class BenchTest(unittest.TestCase):
         self.assertAlmostEqual(k_ratio, 1.0)
         self.assertGreater(iso_ratio, 0.5)
 
+    def test_link_monitor_detects_delay_drop_spike_and_tf_drift(self):
+        mon = bench.LinkMonitor(start_ts=100.0)
+        # 正常帧
+        for i in range(10):
+            t = 100.5 + i * 0.1
+            mon.record_topic("/scan", t, stamp_ts=t - 0.02)
+            mon.record_topic("/odom", t, stamp_ts=t - 0.01)
+            mon.record_tf("map", "odom", t, 0.01, 0.0)
+            mon.record_tf("odom", "base_link", t, 0.2 * i, 0.0)
+        mon.record_tf("base_link", "laser_frame", 100.5, 0.0, 0.0, is_static=True)
+        mon.record_topic("/map", 101.0)
+        snap_ok = mon.snapshot(now=101.5)
+        topics_ok = {r["topic"]: r for r in snap_ok["topics"]}
+        tfs_ok = {r["edge"]: r for r in snap_ok["tfs"]}
+        self.assertEqual(topics_ok["/scan"]["status"], "ok")
+        self.assertEqual(tfs_ok["map → odom"]["status"], "ok")
+        self.assertEqual(tfs_ok["base_link → laser_frame"]["status"], "ok")
+
+        # 注入延迟 + 尖刺 + TF 跳变 + 故障统计 + 打滑状态
+        mon.record_fault_stats(105.0, ["delay", "spike"], dropped_total=15)
+        mon.record_topic("/scan", 105.0, stamp_ts=103.0, detail="越界/尖刺 5 束", extra={"bad_beams": 5})
+        mon.record_tf("map", "odom", 105.0, 0.45, 0.0)
+        mon.record_slip_state(105.0, "S2")
+        snap_bad = mon.snapshot(now=105.2)
+        topics_bad = {r["topic"]: r for r in snap_bad["topics"]}
+        tfs_bad = {r["edge"]: r for r in snap_bad["tfs"]}
+        self.assertEqual(topics_bad["/scan"]["status"], "err")
+        self.assertGreaterEqual(topics_bad["/scan"]["lag_ms"], 1900)
+        self.assertEqual(tfs_bad["map → odom"]["status"], "warn")
+        self.assertGreaterEqual(tfs_bad["map → odom"]["norm_m"], 0.44)
+        ev_msgs = " | ".join(e["msg"] for e in snap_bad["events"])
+        self.assertIn("delay+spike", ev_msgs)
+        self.assertIn("尖刺", ev_msgs)
+        self.assertIn("map → odom", ev_msgs)
+        self.assertIn("S2", ev_msgs)
+
 
 class SimGuiStaticTest(unittest.TestCase):
     def test_sources_and_log_classification(self):
@@ -455,7 +491,8 @@ class SimGuiStaticTest(unittest.TestCase):
         self.assertIn("auto_rviz", gui_src)
         self.assertIn("_rviz_proc", gui_src)
         self.assertIn("_watch_rviz_stderr", gui_src)
-        for token in ("on_clear_faults", "on_rerun_baseline", "_telemetry_proc", "on_run_ab_compare"):
+        for token in ("on_clear_faults", "on_rerun_baseline", "_telemetry_proc",
+                      "on_run_ab_compare", "_build_diag_pane", "_redraw_diag"):
             self.assertIn(token, gui_src)
 
     def test_gui_canvas_projection_helpers(self):

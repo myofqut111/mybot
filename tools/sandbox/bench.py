@@ -260,7 +260,7 @@ def _map_ratios(map_msg):
 
 def build_report(scenario, seconds, est_src, series, map_msg, label='',
                  faults=None, explore_snap=None, fault_events=None,
-                 map_timeline=None, end_ts=None):
+                 map_timeline=None, end_ts=None, diagnostics=None):
     """生成可供 CLI 对比与 GUI 绘图的完整 JSON 报告 {meta, metrics, series}。"""
     row = summarize(scenario, seconds, est_src, series, map_msg, end_ts=end_ts)
     truth = _sorted(series.get('truth') or [])
@@ -329,6 +329,9 @@ def build_report(scenario, seconds, est_src, series, map_msg, label='',
             't_ate': _downsample(t_ate, 180),
             't_map': _downsample(t_map, 180),
             'fault_spans': extract_fault_spans(fevents, t0, end_ts),
+        },
+        'diagnostics': diagnostics or series.get('_diagnostics') or {
+            'topics': [], 'tfs': [], 'events': [], 'summary': '',
         },
     }
 
@@ -413,6 +416,334 @@ def format_compare_markdown(rows, baseline=None, fault=None):
     return '\n'.join(lines)
 
 
+TOPIC_SPECS = (
+    ('/scan', '雷达输入', 5.0, 1.5, 0.35, 1.0, False),
+    ('/odom', '轮式里程计', 8.0, 1.5, 0.35, 1.0, False),
+    ('/odom_guarded', '守门里程计', 5.0, 2.0, 0.40, 1.2, True),
+    ('/odometry/filtered', 'EKF 融合定位', 5.0, 2.0, 0.40, 1.2, True),
+    ('/map', '栅格地图', 0.15, 8.0, None, None, False),
+    ('/cmd_vel', '速度指令', 0.0, 5.0, None, None, True),
+    ('/slip/state', '打滑状态机', 0.0, 5.0, None, None, True),
+    ('/explore/status', '探索状态机', 0.2, 5.0, None, None, True),
+)
+
+TF_CORE_EDGES = (
+    ('map', 'odom', 2.5, 0.25, 0.10, False),
+    ('odom', 'base_link', 1.5, None, 0.25, False),
+    ('base_link', 'laser_frame', None, None, None, True),
+)
+
+
+def _msg_stamp_s(msg):
+    """提取 ROS 消息 header.stamp 秒数（无时间戳返回 None）。"""
+    stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
+    if stamp is None:
+        return None
+    sec = float(getattr(stamp, 'sec', 0))
+    nsec = float(getattr(stamp, 'nanosec', 0))
+    val = sec + nsec * 1e-9
+    return val if val > 1.0 else None
+
+
+class LinkMonitor:
+    """底层通信与 TF 链路实时诊断器（纯 Python，无 ROS 依赖，便于单测）。"""
+
+    def __init__(self, start_ts=None):
+        self.start_ts = float(time.time() if start_ts is None else start_ts)
+        self.topics = {}
+        self.tfs = {}
+        self.events = []
+        self._topic_status = {}
+        self._tf_status = {}
+        self._last_faults = []
+        self._last_dropped = 0
+        self._last_slip = 'normal'
+        self._last_spike_event_ts = 0.0
+        self._last_jump_event_ts = {}
+
+    def _push_event(self, now, level, category, msg):
+        self.events.append({
+            'ts': round(float(now), 2),
+            't_rel': round(max(0.0, float(now) - self.start_ts), 1),
+            'level': level,
+            'category': category,
+            'msg': msg,
+        })
+        if len(self.events) > 120:
+            self.events = self.events[-120:]
+
+    def record_topic(self, topic, recv_ts, stamp_ts=None, detail='', extra=None):
+        now = float(recv_ts)
+        rec = self.topics.get(topic)
+        if rec is None:
+            rec = {
+                'times': [],
+                'count': 0,
+                'last_ts': None,
+                'lag_s': None,
+                'max_lag_s': 0.0,
+                'detail': '',
+                'extra': {},
+            }
+            self.topics[topic] = rec
+        rec['count'] += 1
+        rec['last_ts'] = now
+        rec['times'].append(now)
+        cutoff = now - 3.0
+        if len(rec['times']) > 120 or (rec['times'] and rec['times'][0] < cutoff):
+            rec['times'] = [t for t in rec['times'] if t >= cutoff]
+        if stamp_ts is not None:
+            lag = now - float(stamp_ts)
+            if -5.0 <= lag <= 3600.0:
+                rec['lag_s'] = max(0.0, lag)
+                if rec['lag_s'] > rec['max_lag_s']:
+                    rec['max_lag_s'] = rec['lag_s']
+        if detail:
+            rec['detail'] = detail
+        if extra:
+            rec['extra'].update(extra)
+            if topic == '/scan' and int(extra.get('bad_beams', 0)) >= 3:
+                if now - self._last_spike_event_ts >= 3.0:
+                    self._last_spike_event_ts = now
+                    self._push_event(
+                        now, 'warn', '雷达',
+                        '/scan 检测到 %d 束异常尖刺/越界测距（可能存在反光或 spike 注入）'
+                        % int(extra['bad_beams']))
+
+    def record_tf(self, parent, child, recv_ts, x, y, stamp_ts=None, is_static=False):
+        now = float(recv_ts)
+        p = str(parent or '').lstrip('/')
+        c = str(child or '').lstrip('/')
+        if not p or not c:
+            return
+        key = (p, c)
+        rec = self.tfs.get(key)
+        norm = math.hypot(float(x), float(y))
+        if rec is None:
+            rec = {
+                'times': [],
+                'count': 0,
+                'last_ts': now,
+                'x': float(x),
+                'y': float(y),
+                'norm_m': norm,
+                'jump_m': 0.0,
+                'max_jump_m': 0.0,
+                'lag_s': None,
+                'is_static': bool(is_static),
+            }
+            self.tfs[key] = rec
+        else:
+            jump = math.hypot(float(x) - rec['x'], float(y) - rec['y'])
+            rec['x'] = float(x)
+            rec['y'] = float(y)
+            rec['norm_m'] = norm
+            rec['jump_m'] = jump
+            if jump > rec['max_jump_m']:
+                rec['max_jump_m'] = jump
+            rec['last_ts'] = now
+            if is_static:
+                rec['is_static'] = True
+            if key == ('map', 'odom') and jump >= 0.10:
+                last_ev = self._last_jump_event_ts.get(key, 0.0)
+                if now - last_ev >= 2.0:
+                    self._last_jump_event_ts[key] = now
+                    self._push_event(
+                        now, 'warn', 'TF',
+                        'TF map → odom 发生 %.2f m 跳变（累计偏移 %.2f m，里程计与 SLAM 校正分叉）'
+                        % (jump, norm))
+        rec['count'] += 1
+        if not is_static:
+            rec['times'].append(now)
+            cutoff = now - 3.0
+            if len(rec['times']) > 120 or (rec['times'] and rec['times'][0] < cutoff):
+                rec['times'] = [t for t in rec['times'] if t >= cutoff]
+        if stamp_ts is not None and not is_static:
+            lag = now - float(stamp_ts)
+            if -5.0 <= lag <= 3600.0:
+                rec['lag_s'] = max(0.0, lag)
+
+    def record_fault_stats(self, recv_ts, active_names, dropped_total):
+        now = float(recv_ts)
+        names = sorted(str(x) for x in (active_names or []))
+        if names != self._last_faults:
+            if names:
+                self._push_event(
+                    now, 'warn', '故障',
+                    'fault_bridge 激活故障：%s' % '+'.join(names))
+            elif self._last_faults:
+                self._push_event(
+                    now, 'ok', '故障',
+                    'fault_bridge 已清空全部故障（此前：%s）' % '+'.join(self._last_faults))
+            self._last_faults = names
+        self._last_dropped = int(dropped_total or 0)
+
+    def record_slip_state(self, recv_ts, state_name):
+        now = float(recv_ts)
+        st = str(state_name or 'normal')
+        if st != self._last_slip:
+            if st != 'normal':
+                self._push_event(
+                    now, 'err' if st in ('S2', 'S3', 'S4', 'failed') else 'warn', '状态',
+                    '/slip/state 切入 %s（%s）' % (
+                        st, '触发打滑保护/冻结里程计' if st in ('S2', 'S3', 'S4') else '疑似异常观察'))
+            else:
+                self._push_event(now, 'ok', '状态', '/slip/state 恢复正常（S0/normal）')
+            self._last_slip = st
+
+    @staticmethod
+    def _calc_hz(times, now):
+        valid = [t for t in times if now - t <= 3.0]
+        if len(valid) < 2:
+            return float(len(valid)) / 3.0 if valid else 0.0
+        span = max(valid[-1] - valid[0], 0.1)
+        if now - valid[-1] > 1.5:
+            span = max(now - valid[0], span)
+        return (len(valid) - 1) / span
+
+    def snapshot(self, now=None):
+        now = float(time.time() if now is None else now)
+        elapsed = max(0.0, now - self.start_ts)
+        topic_rows = []
+        err_cnt, warn_cnt = 0, 0
+
+        for topic, label, exp_hz, stale_lim, lag_w, lag_e, optional in TOPIC_SPECS:
+            rec = self.topics.get(topic)
+            if rec is None or rec['last_ts'] is None:
+                status = 'idle' if (optional or elapsed < 4.0) else 'err'
+                note = '未启用/待发' if optional else ('等待首帧…' if elapsed < 4.0 else '未收到任何消息')
+                hz, stale, lag = 0.0, None, None
+                count = 0
+            else:
+                hz = self._calc_hz(rec['times'], now)
+                stale = max(0.0, now - rec['last_ts'])
+                lag = rec['lag_s']
+                count = rec['count']
+                status = 'ok'
+                reasons = []
+                if stale_lim is not None and stale > stale_lim:
+                    if optional and exp_hz == 0.0:
+                        status = 'idle'
+                        reasons.append('空闲 %.1fs' % stale)
+                    else:
+                        status = 'err'
+                        reasons.append('断流 %.1fs' % stale)
+                if lag is not None and lag_e is not None and lag >= lag_e:
+                    status = 'err'
+                    reasons.append('时间戳滞后 %.2fs' % lag)
+                elif lag is not None and lag_w is not None and lag >= lag_w:
+                    if status == 'ok':
+                        status = 'warn'
+                    reasons.append('延迟 %.2fs' % lag)
+                if exp_hz > 0.0 and status != 'err' and hz < exp_hz * 0.65 and elapsed >= 3.0:
+                    status = 'warn'
+                    reasons.append('降频 %.1fHz' % hz)
+                if topic == '/scan' and self._last_dropped > 0:
+                    reasons.append('累计丢帧 %d' % self._last_dropped)
+                if rec.get('detail'):
+                    reasons.append(rec['detail'])
+                note = '；'.join(reasons) if reasons else '正常'
+
+            prev = self._topic_status.get(topic)
+            if prev != status:
+                if status == 'err' and not (optional and rec is None):
+                    self._push_event(now, 'err', '通信', '%s（%s）异常：%s' % (topic, label, note))
+                elif status == 'warn':
+                    self._push_event(now, 'warn', '通信', '%s（%s）降级：%s' % (topic, label, note))
+                elif status == 'ok' and prev in ('err', 'warn'):
+                    self._push_event(now, 'ok', '通信', '%s（%s）恢复正常（%.1f Hz）' % (topic, label, hz))
+                self._topic_status[topic] = status
+
+            if status == 'err':
+                err_cnt += 1
+            elif status == 'warn':
+                warn_cnt += 1
+
+            topic_rows.append({
+                'topic': topic,
+                'label': label,
+                'status': status,
+                'hz': round(hz, 1),
+                'lag_ms': round(lag * 1000.0, 0) if lag is not None else None,
+                'stale_s': round(stale, 1) if stale is not None else None,
+                'count': count,
+                'note': note,
+            })
+
+        tf_rows = []
+        for parent, child, stale_lim, drift_w, jump_w, expect_static in TF_CORE_EDGES:
+            edge = (parent, child)
+            rec = self.tfs.get(edge)
+            name = '%s → %s' % (parent, child)
+            if rec is None:
+                status = 'idle' if elapsed < 4.0 else 'err'
+                note = '等待 TF…' if elapsed < 4.0 else '缺失变换（检查发布节点）'
+                hz, stale, norm, jump, is_static = 0.0, None, None, None, expect_static
+            else:
+                is_static = bool(rec['is_static'])
+                stale = 0.0 if is_static else max(0.0, now - rec['last_ts'])
+                hz = 0.0 if is_static else self._calc_hz(rec['times'], now)
+                norm = rec['norm_m']
+                jump = rec['jump_m']
+                status = 'ok'
+                reasons = []
+                if is_static:
+                    reasons.append('静态 TF 就绪')
+                else:
+                    if stale_lim is not None and stale > stale_lim:
+                        status = 'err'
+                        reasons.append('停更 %.1fs' % stale)
+                    if drift_w is not None and norm >= drift_w:
+                        if status == 'ok':
+                            status = 'warn'
+                        reasons.append('偏移 %.2fm' % norm)
+                    if jump_w is not None and jump >= jump_w:
+                        if status == 'ok':
+                            status = 'warn'
+                        reasons.append('跳变 %.2fm' % jump)
+                note = '；'.join(reasons) if reasons else '正常'
+
+            prev = self._tf_status.get(edge)
+            if prev != status:
+                if status == 'err':
+                    self._push_event(now, 'err', 'TF', 'TF %s 异常：%s' % (name, note))
+                elif status == 'warn':
+                    self._push_event(now, 'warn', 'TF', 'TF %s 告警：%s' % (name, note))
+                elif status == 'ok' and prev in ('err', 'warn'):
+                    self._push_event(now, 'ok', 'TF', 'TF %s 恢复正常' % name)
+                self._tf_status[edge] = status
+
+            if status == 'err':
+                err_cnt += 1
+            elif status == 'warn':
+                warn_cnt += 1
+
+            tf_rows.append({
+                'edge': name,
+                'status': status,
+                'hz': round(hz, 1),
+                'stale_s': round(stale, 1) if stale is not None else None,
+                'norm_m': round(norm, 2) if norm is not None else None,
+                'jump_m': round(jump, 2) if jump is not None else None,
+                'static': is_static,
+                'note': note,
+            })
+
+        if err_cnt:
+            summary = '发现 %d 项严重异常、%d 项降级告警（见下方红/黄项与诊断事件）' % (err_cnt, warn_cnt)
+        elif warn_cnt:
+            summary = '存在 %d 项降级/漂移告警，链路仍可运行' % warn_cnt
+        else:
+            summary = '核心话题与 TF 链路正常'
+
+        return {
+            'topics': topic_rows,
+            'tfs': tf_rows,
+            'events': list(self.events[-60:]),
+            'summary': summary,
+        }
+
+
 # ------------------------------------------------------------------ 采集
 class Collector(object):
     """按话题收时间序列；rclpy 只在真正采集时才导入，--selftest 不依赖 ROS。"""
@@ -423,7 +754,9 @@ class Collector(object):
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
         from geometry_msgs.msg import PoseStamped, Twist
         from nav_msgs.msg import OccupancyGrid, Odometry
+        from sensor_msgs.msg import LaserScan
         from std_msgs.msg import String
+        from tf2_msgs.msg import TFMessage
 
         rclpy.init()
         self._node = Node('sandbox_bench')
@@ -438,6 +771,7 @@ class Collector(object):
         self.map_timeline = []
         self._last_map_sample_ts = 0.0
         self.explore_snap = {}
+        self.link_mon = LinkMonitor()
         node = self._node
         node.create_subscription(PoseStamped, '/sim/ground_truth',
                                  self._on_truth, 10)
@@ -445,6 +779,8 @@ class Collector(object):
                                  self._on_filtered, 10)
         # 使用 qos_profile_sensor_data 同时兼容 RELIABLE 与 BEST_EFFORT 发布者
         from rclpy.qos import qos_profile_sensor_data
+        node.create_subscription(LaserScan, '/scan', self._on_scan,
+                                 qos_profile_sensor_data)
         node.create_subscription(Odometry, '/odom_guarded', self._on_guarded,
                                  qos_profile_sensor_data)
         node.create_subscription(Odometry, '/odom', self._on_odom,
@@ -453,6 +789,7 @@ class Collector(object):
         node.create_subscription(String, '/slip/state', self._on_state, 20)
         node.create_subscription(String, '/sim/fault_stats', self._on_fault_stats, 10)
         node.create_subscription(String, '/explore/status', self._on_explore_status, 10)
+        node.create_subscription(TFMessage, '/tf', self._on_tf, 50)
         latched = False
         try:
             latched = (DurabilityPolicy.TRANSIENT_LOCAL,
@@ -464,30 +801,75 @@ class Collector(object):
             qos.durability = latched[0]
             qos.reliability = latched[1]
             node.create_subscription(OccupancyGrid, '/map', self._on_map, qos)
+            tf_qos = QoSProfile(depth=50)
+            tf_qos.durability = latched[0]
+            tf_qos.reliability = latched[1]
+            node.create_subscription(TFMessage, '/tf_static', self._on_tf_static, tf_qos)
         node.create_subscription(OccupancyGrid, '/map', self._on_map, 1)
 
     # ---- 回调
+    def _on_scan(self, msg):
+        now = time.time()
+        rmin = float(getattr(msg, 'range_min', 0.0) or 0.0)
+        rmax = float(getattr(msg, 'range_max', 0.0) or 0.0)
+        ranges = getattr(msg, 'ranges', ()) or ()
+        bad = 0
+        if rmax > rmin and ranges:
+            for r in ranges:
+                if math.isfinite(r) and (r < rmin * 0.9 or r > rmax * 1.05):
+                    bad += 1
+        detail = ('越界/尖刺 %d 束' % bad) if bad else ''
+        self.link_mon.record_topic(
+            '/scan', now, stamp_ts=_msg_stamp_s(msg), detail=detail,
+            extra={'bad_beams': bad, 'beams': len(ranges)})
+
+    def _on_tf_common(self, msg, is_static):
+        now = time.time()
+        for tf in (getattr(msg, 'transforms', ()) or ()):
+            tr = tf.transform.translation
+            self.link_mon.record_tf(
+                getattr(tf.header, 'frame_id', ''),
+                getattr(tf, 'child_frame_id', ''),
+                now, tr.x, tr.y,
+                stamp_ts=_msg_stamp_s(tf), is_static=is_static)
+
+    def _on_tf(self, msg):
+        self._on_tf_common(msg, False)
+
+    def _on_tf_static(self, msg):
+        self._on_tf_common(msg, True)
+
     def _on_truth(self, msg):
         p = msg.pose.position
         self.series['truth'].append((time.time(), p.x, p.y))
 
     def _on_filtered(self, msg):
+        now = time.time()
         p = msg.pose.pose.position
-        self.series['filtered'].append((time.time(), p.x, p.y))
+        self.series['filtered'].append((now, p.x, p.y))
+        self.link_mon.record_topic('/odometry/filtered', now, stamp_ts=_msg_stamp_s(msg))
 
     def _on_guarded(self, msg):
+        now = time.time()
         p = msg.pose.pose.position
-        self.series['guarded'].append((time.time(), p.x, p.y))
+        self.series['guarded'].append((now, p.x, p.y))
+        self.link_mon.record_topic('/odom_guarded', now, stamp_ts=_msg_stamp_s(msg))
 
     def _on_odom(self, msg):
+        now = time.time()
         p = msg.pose.pose.position
-        self.series['odom'].append((time.time(), p.x, p.y))
+        self.series['odom'].append((now, p.x, p.y))
+        self.link_mon.record_topic('/odom', now, stamp_ts=_msg_stamp_s(msg))
 
     def _on_cmd(self, msg):
+        now = time.time()
         self.series['cmd'].append(
-            (time.time(), msg.linear.x, msg.angular.z))
+            (now, msg.linear.x, msg.angular.z))
+        self.link_mon.record_topic(
+            '/cmd_vel', now, detail='v=%.2f w=%.2f' % (msg.linear.x, msg.angular.z))
 
     def _on_state(self, msg):
+        now = time.time()
         try:
             data = json.loads(msg.data)
         except Exception:                                  # noqa: BLE001
@@ -497,7 +879,9 @@ class Collector(object):
         # S0 是正常态（可信状态机）；其它（S1~S4 / slip / recovery / failed）都算异常段
         if name.upper() == 'S0' or name.lower() == 'normal':
             name = 'normal'
-        self.series['states'].append((time.time(), name))
+        self.series['states'].append((now, name))
+        self.link_mon.record_topic('/slip/state', now, detail=name)
+        self.link_mon.record_slip_state(now, name)
 
     def _on_map(self, msg):
         stamp = getattr(getattr(msg, 'header', None), 'stamp', None)
@@ -511,6 +895,7 @@ class Collector(object):
         self._last_map_sig = sig
         self.map_msg = msg
         now = time.time()
+        self.link_mon.record_topic('/map', now, stamp_ts=_msg_stamp_s(msg))
         if now - self._last_map_sample_ts >= 1.0:
             self._last_map_sample_ts = now
             known_r, iso_r = _map_ratios(msg)
@@ -518,6 +903,7 @@ class Collector(object):
                 self.map_timeline.append((now, known_r, iso_r or 0.0))
 
     def _on_fault_stats(self, msg):
+        now = time.time()
         try:
             data = json.loads(msg.data or '{}')
         except Exception:                                  # noqa: BLE001
@@ -527,15 +913,19 @@ class Collector(object):
         recv_tot = sum(int((v or {}).get('recv', 0)) for v in counts.values())
         sent_tot = sum(int((v or {}).get('sent', 0)) for v in counts.values())
         drop_tot = sum(int((v or {}).get('dropped', 0)) for v in counts.values())
-        self.fault_events.append((time.time(), active, recv_tot, sent_tot, drop_tot))
+        self.fault_events.append((now, active, recv_tot, sent_tot, drop_tot))
+        self.link_mon.record_fault_stats(now, active, drop_tot)
 
     def _on_explore_status(self, msg):
+        now = time.time()
         try:
             data = json.loads(msg.data or '{}')
         except Exception:                                  # noqa: BLE001
             return
         if isinstance(data, dict):
             self.explore_snap = data
+            st = str(data.get('state') or '')
+            self.link_mon.record_topic('/explore/status', now, detail=st)
 
     # ---- 运行
     def spin(self, seconds, live_out='', scenario='', label='', faults=None,
@@ -576,6 +966,7 @@ class Collector(object):
     def result(self):
         src, series = select_est_series(self.series)
         series['_end_ts'] = self._end_ts
+        series['_diagnostics'] = self.link_mon.snapshot(self._end_ts)
         return src, series, self.map_msg
 
 

@@ -149,6 +149,7 @@ class SandboxApp(tk.Tk):
         self.reload_faults()
         self._load_saved_compare()
         self._redraw_compare()
+        self._update_diag_badge()
         self._sync_initial_run_state()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(80, self._drain_ui_queue)
@@ -346,6 +347,11 @@ class SandboxApp(tk.Tk):
             bg=GRIP, fg="white", relief="flat", font=FONT_S, padx=14, pady=4,
             cursor="hand2")
         self.btn_tab_log.pack(side="left", padx=(0, 6))
+        self.btn_tab_diag = tk.Button(
+            tabs, text="链路诊断", command=lambda: self._switch_right_tab("diag"),
+            bg=GREY_BTN, fg=DIM, relief="flat", font=FONT_S, padx=14, pady=4,
+            cursor="hand2")
+        self.btn_tab_diag.pack(side="left", padx=(0, 6))
         self.btn_tab_cmp = tk.Button(
             tabs, text="监控与对照", command=lambda: self._switch_right_tab("compare"),
             bg=GREY_BTN, fg=DIM, relief="flat", font=FONT_S, padx=14, pady=4,
@@ -395,7 +401,11 @@ class SandboxApp(tk.Tk):
         self.log_text.insert("end", "还没有日志：点「启动」跑一个场景，这里会实时滚动。\n", "dim")
         self._placeholder = True
 
-        # ---- Tab 2: 监控与对照 ----
+        # ---- Tab 2: 链路诊断（通信 / TF / 底层事件）----
+        self.diag_pane = tk.Frame(self.right_stack, bg=PANEL)
+        self._build_diag_pane(self.diag_pane)
+
+        # ---- Tab 3: 监控与对照 ----
         self.compare_pane = tk.Frame(self.right_stack, bg=PANEL)
         self._build_compare_pane(self.compare_pane)
 
@@ -458,17 +468,64 @@ class SandboxApp(tk.Tk):
         for cv in (self.canvas_traj, self.canvas_curve, self.canvas_bars):
             cv.bind("<Configure>", lambda e: self._redraw_compare())
 
+    def _build_diag_pane(self, parent):
+        self.diag_summary = tk.Label(
+            parent, text="尚未采集：启动场景后自动监控核心话题频率/延迟、TF 坐标树与异常事件",
+            bg=PANEL, fg=DIM, font=FONT_S, anchor="w")
+        self.diag_summary.pack(side="top", fill="x", padx=12, pady=(2, 6))
+
+        tk.Label(parent, text="底层话题通信状态（实时频率 / 时间戳延迟 / 断流检测）",
+                 bg=PANEL, fg=DIM, font=("Microsoft YaHei UI", 9, "bold"),
+                 anchor="w").pack(side="top", fill="x", padx=12, pady=(0, 2))
+        self.diag_topics_frame = tk.Frame(
+            parent, bg="#141821", highlightbackground=LINE, highlightthickness=1)
+        self.diag_topics_frame.pack(side="top", fill="x", padx=12, pady=(0, 8))
+
+        tk.Label(parent, text="TF 坐标树状态（发布频率 / 停更 / 里程计偏移与跳变）",
+                 bg=PANEL, fg=DIM, font=("Microsoft YaHei UI", 9, "bold"),
+                 anchor="w").pack(side="top", fill="x", padx=12, pady=(0, 2))
+        self.diag_tfs_frame = tk.Frame(
+            parent, bg="#141821", highlightbackground=LINE, highlightthickness=1)
+        self.diag_tfs_frame.pack(side="top", fill="x", padx=12, pady=(0, 8))
+
+        tk.Label(parent, text="底层异常诊断事件流（自动定位断流 / 延迟 / 尖刺 / TF 跳变 / 打滑切换）",
+                 bg=PANEL, fg=DIM, font=("Microsoft YaHei UI", 9, "bold"),
+                 anchor="w").pack(side="top", fill="x", padx=12, pady=(0, 2))
+        ev_wrap = tk.Frame(parent, bg=PANEL)
+        ev_wrap.pack(side="top", fill="both", expand=True, padx=12, pady=(0, 6))
+        self.diag_events_text = tk.Text(
+            ev_wrap, bg="#0f1216", fg="#cfd8e3", font=MONO,
+            relief="flat", wrap="word", height=8)
+        self.diag_events_text.pack(side="left", fill="both", expand=True)
+        ev_sb = tk.Scrollbar(ev_wrap, orient="vertical", command=self.diag_events_text.yview)
+        ev_sb.pack(side="right", fill="y")
+        self.diag_events_text.configure(yscrollcommand=ev_sb.set)
+        self.diag_events_text.tag_configure("err", foreground="#ff7b72")
+        self.diag_events_text.tag_configure("warn", foreground="#e3b341")
+        self.diag_events_text.tag_configure("ok", foreground="#7ee787")
+        self.diag_events_text.tag_configure("info", foreground=DIM)
+
+        tk.Label(
+            parent,
+            text="终端核验命令（点顶部「终端」）：ros2 topic hz /scan ｜ ros2 topic info -v /map ｜ ros2 run tf2_ros tf2_echo map base_link",
+            bg=PANEL, fg=DIM, font=FONT_S, anchor="w"
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 10))
+
     def _switch_right_tab(self, tab):
         self._right_tab = tab
+        for pane in (self.log_pane, self.diag_pane, self.compare_pane):
+            pane.pack_forget()
+        for btn in (self.btn_tab_log, self.btn_tab_diag, self.btn_tab_cmp):
+            btn.configure(bg=GREY_BTN, fg=DIM)
         if tab == "log":
-            self.compare_pane.pack_forget()
             self.log_pane.pack(fill="both", expand=True)
             self.btn_tab_log.configure(bg=GRIP, fg="white")
-            self.btn_tab_cmp.configure(bg=GREY_BTN, fg=DIM)
+        elif tab == "diag":
+            self.diag_pane.pack(fill="both", expand=True)
+            self.btn_tab_diag.configure(bg=GRIP, fg="white")
+            self._redraw_diag()
         else:
-            self.log_pane.pack_forget()
             self.compare_pane.pack(fill="both", expand=True)
-            self.btn_tab_log.configure(bg=GREY_BTN, fg=DIM)
             self.btn_tab_cmp.configure(bg=GRIP, fg="white")
             self._redraw_compare()
 
@@ -1135,6 +1192,7 @@ class SandboxApp(tk.Tk):
                 messagebox.showerror("一键A/B对照", str(err))
                 return
             self._load_saved_compare()
+            self._update_diag_badge()
             self._switch_right_tab("compare")
             self.status_left.configure(text="A/B 对照完成（已生成差异表与图表）")
             self._append_line("[A/B] 对照完成，已切换到「监控与对照」查看差异")
@@ -1202,6 +1260,99 @@ class SandboxApp(tk.Tk):
         self._draw_traj_canvas(base, fault)
         self._draw_curve_canvas(base, fault)
         self._draw_bars_canvas(rows)
+
+    def _update_diag_badge(self):
+        rep = self._live_report or self._compare_fault
+        diag = (rep or {}).get("diagnostics") or {}
+        bad = sum(
+            1 for r in (diag.get("topics") or []) + (diag.get("tfs") or [])
+            if r.get("status") in ("err", "warn")
+        )
+        if hasattr(self, "btn_tab_diag"):
+            self.btn_tab_diag.configure(
+                text=("链路诊断 (⚠%d)" % bad) if bad else "链路诊断")
+
+    def _redraw_diag(self):
+        if not hasattr(self, "diag_topics_frame"):
+            return
+        rep = self._live_report or self._compare_fault
+        diag = (rep or {}).get("diagnostics") or {}
+        topics = diag.get("topics") or []
+        tfs = diag.get("tfs") or []
+        events = diag.get("events") or []
+        summary = diag.get("summary") or "尚未采集：启动场景后自动监控核心话题频率/延迟、TF 坐标树与异常事件"
+        has_err = any(r.get("status") == "err" for r in topics + tfs)
+        has_warn = any(r.get("status") == "warn" for r in topics + tfs)
+        sum_fg = "#ff7b72" if has_err else ("#e3b341" if has_warn else ("#7ee787" if topics else DIM))
+        self.diag_summary.configure(text=summary, fg=sum_fg)
+
+        status_style = {
+            "ok": ("● 正常", "#7ee787"),
+            "warn": ("▲ 降级", "#e3b341"),
+            "err": ("✖ 异常", "#ff7b72"),
+            "idle": ("○ 待机", DIM),
+        }
+
+        for child in self.diag_topics_frame.winfo_children():
+            child.destroy()
+        t_headers = ("状态", "话题", "作用", "频率", "延迟", "停滞", "说明")
+        for c, h in enumerate(t_headers):
+            tk.Label(
+                self.diag_topics_frame, text=h, bg="#141821", fg=DIM,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                anchor="w" if c in (0, 1, 2, 6) else "e", padx=6, pady=2
+            ).grid(row=0, column=c, sticky="ew")
+        self.diag_topics_frame.columnconfigure(1, weight=2)
+        self.diag_topics_frame.columnconfigure(6, weight=3)
+        for idx, r in enumerate(topics, start=1):
+            st_txt, st_fg = status_style.get(r.get("status"), ("-", DIM))
+            hz_txt = ("%.1f Hz" % r["hz"]) if r.get("count") else "-"
+            lag_txt = ("%.0f ms" % r["lag_ms"]) if r.get("lag_ms") is not None else "-"
+            stale_txt = ("%.1f s" % r["stale_s"]) if r.get("stale_s") is not None else "-"
+            vals = (st_txt, r.get("topic", ""), r.get("label", ""), hz_txt, lag_txt, stale_txt, r.get("note", ""))
+            for c, val in enumerate(vals):
+                fg = st_fg if c in (0, 6) else (INK if c in (1, 2) else "#cfd8e3")
+                tk.Label(
+                    self.diag_topics_frame, text=val, bg="#141821", fg=fg,
+                    font=MONO if c in (1, 3, 4, 5) else FONT_S,
+                    anchor="w" if c in (0, 1, 2, 6) else "e", padx=6, pady=1
+                ).grid(row=idx, column=c, sticky="ew")
+
+        for child in self.diag_tfs_frame.winfo_children():
+            child.destroy()
+        tf_headers = ("状态", "TF 变换", "频率", "停滞", "累计偏移", "最近跳变", "说明")
+        for c, h in enumerate(tf_headers):
+            tk.Label(
+                self.diag_tfs_frame, text=h, bg="#141821", fg=DIM,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                anchor="w" if c in (0, 1, 6) else "e", padx=6, pady=2
+            ).grid(row=0, column=c, sticky="ew")
+        self.diag_tfs_frame.columnconfigure(1, weight=2)
+        self.diag_tfs_frame.columnconfigure(6, weight=3)
+        for idx, r in enumerate(tfs, start=1):
+            st_txt, st_fg = status_style.get(r.get("status"), ("-", DIM))
+            hz_txt = "static" if r.get("static") else (("%.1f Hz" % r["hz"]) if r.get("stale_s") is not None else "-")
+            stale_txt = "0.0 s" if r.get("static") else (("%.1f s" % r["stale_s"]) if r.get("stale_s") is not None else "-")
+            norm_txt = ("%.2f m" % r["norm_m"]) if r.get("norm_m") is not None else "-"
+            jump_txt = ("%.2f m" % r["jump_m"]) if r.get("jump_m") is not None else "-"
+            vals = (st_txt, r.get("edge", ""), hz_txt, stale_txt, norm_txt, jump_txt, r.get("note", ""))
+            for c, val in enumerate(vals):
+                fg = st_fg if c in (0, 6) else (INK if c == 1 else "#cfd8e3")
+                tk.Label(
+                    self.diag_tfs_frame, text=val, bg="#141821", fg=fg,
+                    font=MONO if c in (1, 2, 3, 4, 5) else FONT_S,
+                    anchor="w" if c in (0, 1, 6) else "e", padx=6, pady=1
+                ).grid(row=idx, column=c, sticky="ew")
+
+        self.diag_events_text.delete("1.0", "end")
+        if not events:
+            self.diag_events_text.insert("end", "暂无异常事件（注入故障或发生 TF 漂移/断流时会自动记录在此）\n", "info")
+        else:
+            for ev in events:
+                line = "[+%5.1fs] [%s] %s\n" % (
+                    float(ev.get("t_rel", 0.0)), ev.get("category", "系统"), ev.get("msg", ""))
+                self.diag_events_text.insert("end", line, ev.get("level", "info"))
+            self.diag_events_text.see("end")
 
     def _draw_traj_canvas(self, base, fault):
         cv = self.canvas_traj
@@ -1462,8 +1613,11 @@ class SandboxApp(tk.Tk):
                     self._live_report_mtime = mtime
                     with open(self._live_report_path, encoding="utf-8") as fh:
                         self._live_report = json.load(fh)
+                    self._update_diag_badge()
                     if self._right_tab == "compare":
                         self._redraw_compare()
+                    elif self._right_tab == "diag":
+                        self._redraw_diag()
             except Exception:                           # noqa: BLE001
                 pass
         self.after(400, self._poll)
