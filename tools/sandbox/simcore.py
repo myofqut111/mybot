@@ -362,11 +362,12 @@ fi
 BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
-PARAM_ARGS=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
+PARAM_ARGS=()
 MOCK_REMAPS=(-r /scan:=/scan_raw)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
+PARAM_ARGS+=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
 if [ -f "$MAP" ]; then
   PARAM_ARGS+=(-p map_yaml:="$MAP" -p publish_map_topic:=/map)
   MOCK_REMAPS+=(-r /map:=/mock/map)
@@ -398,11 +399,12 @@ fi
 BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
-PARAM_ARGS=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
+PARAM_ARGS=()
 MOCK_REMAPS=(-r /scan:=/scan_raw)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
+PARAM_ARGS+=(-p blocked_file:="$MYBOT_SIM_ROOT/data/blocked.json")
 if [ -f "$MAP" ]; then
   PARAM_ARGS+=(-p map_yaml:="$MAP" -p publish_map_topic:=/map)
   MOCK_REMAPS+=(-r /map:=/mock/map)

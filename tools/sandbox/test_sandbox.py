@@ -230,6 +230,9 @@ class SimcoreTest(SandboxTempMixin, unittest.TestCase):
             tpl = simcore.TEMPLATES[name]
             self.assertIn("-r __node:=explore_node", tpl)
             self.assertIn("look_around:=false", tpl)
+            # ROS 2 Humble 中 --params-file 必须位于所有 -p 之前，否则 yaml 里 drive:false 会覆盖后续 -p drive:=true
+            self.assertLess(tpl.index("--params-file"), tpl.index("-p blocked_file:="))
+            self.assertLess(tpl.index("--params-file"), tpl.index("-p drive:=true"))
 
     def test_clear_faults_and_domain_zero_guard(self):
         root = self._patch_simcore_root(self._mk_root())
