@@ -264,6 +264,35 @@ class SimcoreTest(SandboxTempMixin, unittest.TestCase):
         self.assertTrue(simcore._is_legacy_ros_cmdline(
             ["/home/my/fishbot_full_ws/install/fishbot_slip/lib/fishbot_slip/slip_executor"]))
 
+    def test_param_diff_snapshot_and_restore_default(self):
+        root = self._patch_simcore_root(self._mk_root())
+        simcore.ensure_dirs()
+        ws_install = os.path.join(root, "fake_install")
+        src_cfg = os.path.join(ws_install, "fishbot_explore", "share", "fishbot_explore", "config")
+        os.makedirs(src_cfg, exist_ok=True)
+        with open(os.path.join(src_cfg, "explore.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "explore_node:\n"
+                "  ros__parameters:\n"
+                "    carve_max_range_m: 4.0\n"
+                "    w_distance: 0.6\n"
+                "    blocked_file: \"~/.ros/mybot_blocked.json\"\n"
+            )
+        copied = simcore.seed_configs(ws_install=ws_install)
+        self.assertEqual(copied, ["explore.yaml"])
+        self.assertEqual(simcore.diff_params_from_default(ws_install=ws_install), [])
+
+        simcore.set_param("explore.yaml", "explore_node.ros__parameters.carve_max_range_m", "2.0")
+        diffs = simcore.diff_params_from_default(ws_install=ws_install)
+        self.assertEqual(diffs, [("explore.yaml", "carve_max_range_m", 4.0, 2.0)])
+
+        snap = simcore.snapshot_configs()
+        simcore.restore_default_configs(ws_install=ws_install)
+        self.assertEqual(simcore.diff_params_from_default(ws_install=ws_install), [])
+        simcore.restore_configs(snap)
+        self.assertEqual(simcore.diff_params_from_default(ws_install=ws_install),
+                         [("explore.yaml", "carve_max_range_m", 4.0, 2.0)])
+
 
 class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
     def _load_template_module(self, root, rel):
@@ -597,7 +626,7 @@ class SimGuiStaticTest(unittest.TestCase):
         self.assertIn("_rviz_proc", gui_src)
         self.assertIn("_watch_rviz_stderr", gui_src)
         for token in ("on_clear_faults", "on_rerun_baseline", "_telemetry_proc",
-                      "on_run_ab_compare", "_build_diag_pane", "_redraw_diag"):
+                      "on_run_ab_compare", "_build_diag_pane", "_redraw_diag", "on_reset_params"):
             self.assertIn(token, gui_src)
 
     def test_gui_canvas_projection_helpers(self):

@@ -301,8 +301,10 @@ class SandboxApp(tk.Tk):
         row = tk.Frame(card, bg=PANEL)
         row.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
         tk.Button(row, text="应用", command=self.on_apply_params, bg=GRIP, fg="white",
-                  relief="flat", font=FONT_S, padx=14, cursor="hand2").pack(side="right")
-        self.param_hint = tk.Label(row, text="改完点应用，重启场景后生效", bg=PANEL,
+                  relief="flat", font=FONT_S, padx=14, cursor="hand2").pack(side="right", padx=(6, 0))
+        tk.Button(row, text="恢复默认", command=self.on_reset_params, bg=GREY_BTN, fg=INK,
+                  relief="flat", font=FONT_S, padx=10, cursor="hand2").pack(side="right")
+        self.param_hint = tk.Label(row, text="改完点应用，或直接点「一键A/B自动对照」", bg=PANEL,
                                    fg=DIM, font=FONT_S)
         self.param_hint.pack(side="left")
 
@@ -1058,6 +1060,16 @@ class SandboxApp(tk.Tk):
             if scn and messagebox.askyesno("参数已更新", "是否立即重启场景「%s」使参数生效？" % scn):
                 self.on_stop(on_stopped=lambda s=scn: self._start_scenario(s))
 
+    def on_reset_params(self):
+        restored = simcore.restore_default_configs()
+        self.reload_params()
+        self._refresh_param_mtimes()
+        if restored:
+            self.param_hint.configure(text="已恢复默认参数（%s）" % ", ".join(restored))
+            self._append_line("[params] 已恢复出厂默认参数：%s" % ", ".join(restored))
+        else:
+            self.param_hint.configure(text="未找到默认配置源")
+
     def on_fault_toggle(self):
         """勾选/改参数即时写 faults.json —— 故障桥 1 秒内自己重载，不用重启。"""
         active = self.write_faults_snapshot()
@@ -1147,16 +1159,28 @@ class SandboxApp(tk.Tk):
         if not scn:
             messagebox.showwarning("一键A/B对照", "请先选择一个场景")
             return
+        # 自动同步左侧参数框里尚未点「应用」的改动，避免用户忘了点应用
+        for filename, path, _kind, var in self.param_rows:
+            try:
+                simcore.set_param(filename, path, var.get())
+            except Exception:                           # noqa: BLE001
+                pass
+        self._refresh_param_mtimes()
+
         user_faults = self.write_faults_snapshot()
-        if not user_faults:
+        param_diffs = simcore.diff_params_from_default()
+        if not user_faults and not param_diffs:
             hint = (
-                "请先在左侧「故障注入」勾选至少一项故障（例如丢帧/加噪/延迟/尖刺），\n"
-                "系统会先跑一轮无故障基线(A)，再跑一轮故障组(B)并自动绘图对照。"
+                "请先执行以下任一操作，再点「一键A/B自动对照」：\n"
+                "  1) 在左侧「故障注入」勾选至少一项故障（对照：无故障基线 A vs 故障组 B）；\n"
+                "  2) 在左侧「参数」修改任意参数（对照：出厂默认参数 A vs 修改后参数 B）。"
             )
             if scn.endswith("_slip.sh"):
                 hint += "\n\n提示：*_slip.sh 场景自带底盘打滑，两轮都会触发内置打滑；如需纯无故障基线，建议改选不含 _slip 的对应场景。"
             messagebox.showinfo("一键A/B对照", hint)
             return
+
+        param_mode = (not user_faults) and bool(param_diffs)
         try:
             seconds = max(15, min(900, int(float(self._ab_duration.get().strip()))))
         except ValueError:
@@ -1167,33 +1191,65 @@ class SandboxApp(tk.Tk):
         state = simcore.load_state()
         env = simcore.child_env(state.get("domain", 42), state.get("http_port", 8180))
         bench_py = os.path.join(simcore.SANDBOX_DIR, "bench.py")
+        user_cfg_snap = simcore.snapshot_configs() if param_mode else None
+        diff_desc = ", ".join("%s:%s→%s" % (k, dv, cv) for _, k, dv, cv in param_diffs[:3])
+        if len(param_diffs) > 3:
+            diff_desc += " 等%d项" % len(param_diffs)
 
         def _work():
             try:
-                self._log_async("[A/B] 1/2 正在跑无故障基线(A)：%s（%d s）…" % (scn, seconds))
-                simcore.clear_faults()
-                r1 = subprocess.run(
-                    [sys.executable, bench_py, "--scenario", scn,
-                     "--seconds", str(seconds), "--warmup", "4",
-                     "--label", "无故障基线(A)", "--series-out", base_out],
-                    env=env, capture_output=True, text=True, timeout=seconds + 90)
-                if r1.returncode != 0:
-                    raise RuntimeError("基线(A)运行失败：%s" % (r1.stderr or r1.stdout)[-400:])
+                if param_mode:
+                    self._log_async("[A/B参数] 1/2 正在跑默认参数基线(A)：%s（%d s）…" % (scn, seconds))
+                    simcore.clear_faults()
+                    simcore.restore_default_configs()
+                    r1 = subprocess.run(
+                        [sys.executable, bench_py, "--scenario", scn,
+                         "--seconds", str(seconds), "--warmup", "4",
+                         "--label", "默认参数(A)", "--series-out", base_out],
+                        env=env, capture_output=True, text=True, timeout=seconds + 90)
+                    if r1.returncode != 0:
+                        raise RuntimeError("默认参数(A)运行失败：%s" % (r1.stderr or r1.stdout)[-400:])
 
-                self._log_async("[A/B] 2/2 正在跑故障组(B)：%s（故障=%s，%d s）…"
-                                % (scn, list(user_faults.keys()) or "场景内置打滑", seconds))
-                fpath = os.path.join(simcore.ROOT, "faults.json")
-                with open(fpath + ".tmp", "w", encoding="utf-8") as fh:
-                    json.dump(user_faults, fh, ensure_ascii=False, indent=2)
-                os.replace(fpath + ".tmp", fpath)
-                r2 = subprocess.run(
-                    [sys.executable, bench_py, "--scenario", scn,
-                     "--seconds", str(seconds), "--warmup", "4",
-                     "--label", "故障组(B)", "--series-out", fault_out],
-                    env=env, capture_output=True, text=True, timeout=seconds + 90)
-                if r2.returncode != 0:
-                    raise RuntimeError("故障组(B)运行失败：%s" % (r2.stderr or r2.stdout)[-400:])
+                    self._log_async("[A/B参数] 2/2 正在跑新参数组(B)：%s（%s，%d s）…"
+                                    % (scn, diff_desc, seconds))
+                    simcore.restore_configs(user_cfg_snap)
+                    r2 = subprocess.run(
+                        [sys.executable, bench_py, "--scenario", scn,
+                         "--seconds", str(seconds), "--warmup", "4",
+                         "--label", "新参数(B: %s)" % diff_desc, "--series-out", fault_out],
+                        env=env, capture_output=True, text=True, timeout=seconds + 90)
+                    if r2.returncode != 0:
+                        raise RuntimeError("新参数(B)运行失败：%s" % (r2.stderr or r2.stdout)[-400:])
+                else:
+                    self._log_async("[A/B] 1/2 正在跑无故障基线(A)：%s（%d s）…" % (scn, seconds))
+                    simcore.clear_faults()
+                    r1 = subprocess.run(
+                        [sys.executable, bench_py, "--scenario", scn,
+                         "--seconds", str(seconds), "--warmup", "4",
+                         "--label", "无故障基线(A)", "--series-out", base_out],
+                        env=env, capture_output=True, text=True, timeout=seconds + 90)
+                    if r1.returncode != 0:
+                        raise RuntimeError("基线(A)运行失败：%s" % (r1.stderr or r1.stdout)[-400:])
+
+                    self._log_async("[A/B] 2/2 正在跑故障组(B)：%s（故障=%s，%d s）…"
+                                    % (scn, list(user_faults.keys()) or "场景内置打滑", seconds))
+                    fpath = os.path.join(simcore.ROOT, "faults.json")
+                    with open(fpath + ".tmp", "w", encoding="utf-8") as fh:
+                        json.dump(user_faults, fh, ensure_ascii=False, indent=2)
+                    os.replace(fpath + ".tmp", fpath)
+                    r2 = subprocess.run(
+                        [sys.executable, bench_py, "--scenario", scn,
+                         "--seconds", str(seconds), "--warmup", "4",
+                         "--label", "故障组(B)", "--series-out", fault_out],
+                        env=env, capture_output=True, text=True, timeout=seconds + 90)
+                    if r2.returncode != 0:
+                        raise RuntimeError("故障组(B)运行失败：%s" % (r2.stderr or r2.stdout)[-400:])
             finally:
+                if param_mode and user_cfg_snap is not None:
+                    try:
+                        simcore.restore_configs(user_cfg_snap)
+                    except OSError:
+                        pass
                 fpath = os.path.join(simcore.ROOT, "faults.json")
                 try:
                     with open(fpath + ".tmp", "w", encoding="utf-8") as fh:

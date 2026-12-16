@@ -866,27 +866,128 @@ SEED_CONFIGS = (
 )
 
 
-def seed_configs(ws_install=None):
-    """从已安装的 share 目录里挑几份 yaml 放到沙盒 config/（只补缺）。"""
+def default_config_text(target, ws_install=None):
+    """读取 SEED_CONFIGS 中对应配置文件的出厂默认内容（并规范化沙盒 blocked.json 路径）。"""
     base = ws_install or os.path.join(HOME, "fishbot_full_ws", "install")
-    copied = []
-    for package, rel, target in SEED_CONFIGS:
-        src = os.path.join(base, package, "share", package, rel)
-        dst = os.path.join(ROOT, "config", target)
-        if os.path.exists(dst) or not os.path.exists(src):
+    for package, rel, name in SEED_CONFIGS:
+        if name != target:
             continue
+        src = os.path.join(base, package, "share", package, rel)
+        if not os.path.exists(src):
+            return None
+        with open(src, encoding="utf-8") as fh:
+            text = fh.read()
         if target == "explore.yaml":
-            with open(src, encoding="utf-8") as fh:
-                text = fh.read()
             blocked_dst = os.path.join(ROOT, "data", "blocked.json").replace("\\", "/")
             for legacy in ("~/.ros/mybot_blocked.json", "~/.ros/fishbot_blocked.json"):
                 text = text.replace(legacy, blocked_dst)
-            with open(dst, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(text)
-        else:
-            shutil.copy2(src, dst)
+        return text
+    return None
+
+
+def seed_configs(ws_install=None):
+    """从已安装的 share 目录里挑几份 yaml 放到沙盒 config/（只补缺）。"""
+    copied = []
+    for _package, _rel, target in SEED_CONFIGS:
+        dst = os.path.join(ROOT, "config", target)
+        if os.path.exists(dst):
+            continue
+        text = default_config_text(target, ws_install=ws_install)
+        if text is None:
+            continue
+        with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
         copied.append(target)
     return copied
+
+
+def snapshot_configs():
+    """把沙盒 config/*.yaml 当前文本读入内存字典，供参数 A/B 对照后无损还原。"""
+    snap = {}
+    cfg_dir = os.path.join(ROOT, "config")
+    if not os.path.isdir(cfg_dir):
+        return snap
+    for name in sorted(os.listdir(cfg_dir)):
+        if name.endswith((".yaml", ".yml")):
+            path = os.path.join(cfg_dir, name)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    snap[name] = fh.read()
+            except OSError:
+                pass
+    return snap
+
+
+def restore_configs(snap):
+    """原子写回由 snapshot_configs() 保存的配置文本。"""
+    cfg_dir = os.path.join(ROOT, "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    for name, text in (snap or {}).items():
+        path = os.path.join(cfg_dir, name)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+
+
+def restore_default_configs(ws_install=None):
+    """将沙盒 config/*.yaml 恢复为出厂默认配置，返回恢复的文件名列表。"""
+    cfg_dir = os.path.join(ROOT, "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    restored = []
+    for _package, _rel, target in SEED_CONFIGS:
+        text = default_config_text(target, ws_install=ws_install)
+        if text is None:
+            continue
+        path = os.path.join(cfg_dir, target)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+        restored.append(target)
+    return restored
+
+
+def _flatten_yaml_scalars(data, prefix=""):
+    out = {}
+    if isinstance(data, dict):
+        for k, v in data.items():
+            sub = ("%s.%s" % (prefix, k)) if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_flatten_yaml_scalars(v, sub))
+            elif isinstance(v, (bool, int, float, str)):
+                out[sub] = v
+    return out
+
+
+def diff_params_from_default(ws_install=None):
+    """对比沙盒 config/*.yaml 与出厂默认配置，返回 [(file, key, default, current), ...]。"""
+    import yaml
+    diffs = []
+    cfg_dir = os.path.join(ROOT, "config")
+    if not os.path.isdir(cfg_dir):
+        return diffs
+    for _package, _rel, target in SEED_CONFIGS:
+        cur_path = os.path.join(cfg_dir, target)
+        if not os.path.exists(cur_path):
+            continue
+        def_text = default_config_text(target, ws_install=ws_install)
+        if def_text is None:
+            continue
+        try:
+            with open(cur_path, encoding="utf-8") as fh:
+                cur_data = yaml.safe_load(fh.read()) or {}
+            def_data = yaml.safe_load(def_text) or {}
+        except Exception:                               # noqa: BLE001
+            continue
+        cur_flat = _flatten_yaml_scalars(cur_data)
+        def_flat = _flatten_yaml_scalars(def_data)
+        for key, cval in sorted(cur_flat.items()):
+            dval = def_flat.get(key)
+            if dval != cval:
+                short_key = key.rsplit(".", 1)[-1]
+                diffs.append((target, short_key, dval, cval))
+    return diffs
 
 
 def write_templates(force=False):
