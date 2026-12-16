@@ -13,6 +13,7 @@
 然后浏览器打开 http://127.0.0.1:8080 —— 与接真车时的前端完全一致。
 """
 import math
+import random
 import threading
 import time
 
@@ -90,6 +91,12 @@ class MockRobot(Node):
         self.declare_parameter('enable_fake_nav', True)
         self.declare_parameter('publish_costmaps', True)
         self.declare_parameter('publish_amcl', True)
+        # 真实传感器基础底噪（默认贴近 RPLIDAR + 差速编码器 + MPU6050；置 0 可切回理想无噪）
+        self.declare_parameter('scan_noise_sigma', 0.015)
+        self.declare_parameter('odom_v_noise_sigma', 0.01)
+        self.declare_parameter('odom_w_noise_sigma', 0.015)
+        self.declare_parameter('imu_w_noise_sigma', 0.008)
+        self.declare_parameter('noise_seed', 0)
 
         self._tick_hz = max(1.0, float(self.get_parameter('tick_hz').value))
         self._scan_hz = max(0.5, float(self.get_parameter('scan_hz').value))
@@ -132,6 +139,12 @@ class MockRobot(Node):
         self._fake_nav_enabled = _parse_bool_param(self.get_parameter('enable_fake_nav').value)
         self._costmaps_enabled = _parse_bool_param(self.get_parameter('publish_costmaps').value)
         self._amcl_enabled = _parse_bool_param(self.get_parameter('publish_amcl').value)
+        self._scan_noise_sigma = max(0.0, float(self.get_parameter('scan_noise_sigma').value))
+        self._odom_v_noise_sigma = max(0.0, float(self.get_parameter('odom_v_noise_sigma').value))
+        self._odom_w_noise_sigma = max(0.0, float(self.get_parameter('odom_w_noise_sigma').value))
+        self._imu_w_noise_sigma = max(0.0, float(self.get_parameter('imu_w_noise_sigma').value))
+        seed = int(self.get_parameter('noise_seed').value)
+        self._rng = random.Random(seed) if seed else random.Random()
         self._started_at = time.monotonic()
         self._goal = None
         self._last_tick = time.monotonic()
@@ -498,8 +511,14 @@ class MockRobot(Node):
                         replan_pts = []
             self._pose = new_pose
             pose = self._pose
-            # 轮子版本：撞停也照转（这才是真车打滑的样子），不做碰撞检查
-            self._odom_pose = mock_world.step(self._odom_pose, vx, wz, dt)
+            # 轮子版本：撞停也照转（这才是真车打滑的样子），并在运动时叠加真实编码器基础底噪
+            odom_vx = vx
+            odom_wz = wz
+            if abs(vx) > 1e-3 and self._odom_v_noise_sigma > 0.0:
+                odom_vx = vx + self._rng.gauss(0.0, self._odom_v_noise_sigma)
+            if (abs(vx) > 1e-3 or abs(wz) > 1e-3) and self._odom_w_noise_sigma > 0.0:
+                odom_wz = wz + self._rng.gauss(0.0, self._odom_w_noise_sigma)
+            self._odom_pose = mock_world.step(self._odom_pose, odom_vx, odom_wz, dt)
             last_t = self._truth_trail[-1]
             if math.hypot(pose[0] - last_t[0], pose[1] - last_t[1]) >= 0.05:
                 self._truth_trail.append(pose)
@@ -517,7 +536,7 @@ class MockRobot(Node):
 
         stamp = self.get_clock().now().to_msg()
         self._publish_tf(stamp, pose)
-        self._publish_odom(stamp, self._odom_pose, vx, wz)
+        self._publish_odom(stamp, self._odom_pose, odom_vx, odom_wz)
         self._publish_imu(stamp, wz)
         self._publish_ground_truth(stamp, pose)
         if self._amcl_enabled and self._amcl_pub is not None:
@@ -576,9 +595,12 @@ class MockRobot(Node):
         msg = Imu()
         msg.header.stamp = stamp
         msg.header.frame_id = 'base_link'
-        msg.angular_velocity.z = float(wz)
-        # 一点点噪声，让 acc_rms 类判据不至于恒为 0
-        msg.linear_acceleration.z = 9.81 + 0.02 * math.sin(stamp.sec + stamp.nanosec * 1e-9)
+        imu_wz = float(wz)
+        if self._imu_w_noise_sigma > 0.0:
+            imu_wz += self._rng.gauss(0.0, self._imu_w_noise_sigma)
+        msg.angular_velocity.z = imu_wz
+        # 叠加真实 IMU 加速度底噪，让 acc_rms 类判据贴近真机
+        msg.linear_acceleration.z = 9.81 + self._rng.gauss(0.0, 0.03)
         msg.orientation_covariance[0] = -1.0
         self._imu_pub.publish(msg)
 
@@ -637,7 +659,9 @@ class MockRobot(Node):
                           + scan.angle_increment * (len(fields['ranges']) - 1))
         scan.range_min = fields['range_min']
         scan.range_max = fields['range_max']
-        scan.ranges = fields['ranges']
+        scan.ranges = mock_world.add_scan_noise(
+            fields['ranges'], self._scan_noise_sigma,
+            fields['range_min'], fields['range_max'], rng=self._rng)
         self._scan_pub.publish(scan)
 
     def _slow(self):

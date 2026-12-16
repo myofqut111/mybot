@@ -60,6 +60,11 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 | `enable_fake_nav` | `true` | 是否启用假 `navigate_to_pose`（接真 Nav2 时置 `false`） |
 | `publish_costmaps` | `true` | 是否发假代价地图（接真 Nav2 时置 `false`） |
 | `publish_amcl` | `true` | 是否发假 `/amcl_pose`（建图/纯仿真需隔离时置 `false`） |
+| `scan_noise_sigma` | `0.015` | 激光测距基础高斯底噪（m，贴近 RPLIDAR；置 `0.0` 为理想无噪） |
+| `odom_v_noise_sigma` | `0.01` | 运动时轮式里程计线速度底噪（m/s） |
+| `odom_w_noise_sigma` | `0.015` | 运动时轮式里程计角速度底噪（rad/s） |
+| `imu_w_noise_sigma` | `0.008` | IMU 陀螺仪角速度底噪（rad/s） |
+| `noise_seed` | `0` | 随机种子（`0` 每次随机，非 0 可复现） |
 
 注意：判据 `r_high = 0.60`、`r_low = 0.36`。`slip_ratio` 0.35 对应滑移率
 0.35，低于确认门槛，判据**不会**触发；沙盒场景用 0.8。

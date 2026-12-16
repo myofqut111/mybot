@@ -237,5 +237,20 @@ class TestPlanPathMarginRecovery(unittest.TestCase):
             self.assertEqual(used_blocked[row * self.w + col], 0)
 
 
+class TestBaselineScanNoise(unittest.TestCase):
+    def test_zero_sigma_is_noop_and_nonzero_clamps_and_keeps_inf_nan(self):
+        import random
+        raw = [0.12, 2.5, 8.0, float('inf'), float('nan')]
+        self.assertEqual(mock_world.add_scan_noise(raw, 0.0)[:3], raw[:3])
+        noisy = mock_world.add_scan_noise(
+            raw, 0.5, range_min=0.12, range_max=8.0, rng=random.Random(42))
+        self.assertTrue(math.isinf(noisy[3]))
+        self.assertTrue(math.isnan(noisy[4]))
+        for idx in (0, 1, 2):
+            self.assertGreaterEqual(noisy[idx], 0.12)
+            self.assertLessEqual(noisy[idx], 8.0)
+        self.assertNotAlmostEqual(noisy[1], 2.5, places=4)
+
+
 if __name__ == '__main__':
     unittest.main()

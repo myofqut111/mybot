@@ -395,6 +395,30 @@ def wrap_angle(angle):
     return angle
 
 
+def add_scan_noise(ranges, sigma, range_min=0.12, range_max=8.0, rng=None):
+    """给有限激光测距叠加高斯基础噪声，跳过 inf/nan 并钳位到 [range_min, range_max]。"""
+    sigma = float(sigma or 0.0)
+    if sigma <= 0.0:
+        return list(ranges)
+    if rng is None:
+        import random
+        rng = random
+    rmin = float(range_min)
+    rmax = float(range_max)
+    out = []
+    for r in ranges:
+        if not math.isfinite(r):
+            out.append(r)
+            continue
+        val = float(r) + rng.gauss(0.0, sigma)
+        if rmax > rmin:
+            val = min(rmax, max(rmin, val))
+        else:
+            val = max(0.0, val)
+        out.append(val)
+    return out
+
+
 def step(pose, vx, wz, dt):
     """单轮车积分一步。pose=(x, y, yaw)，返回新 pose。"""
     x, y, yaw = pose
