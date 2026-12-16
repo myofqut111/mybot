@@ -306,10 +306,12 @@ class FaultBridge(Node):
     def _guard(self):
         now = time.time()
         for key in self._pubs:
+            raw_topic = self._topics.get(key, "/" + key)
+            if not raw_topic.endswith("_raw"):
+                continue
             last = self._last_rx.get(key, 0.0)
             if now - last > 2 * self._guard_s and key not in self._warned:
                 self._warned.add(key)
-                raw_topic = self._topics.get(key, "/" + key)
                 self.get_logger().warn(format_missing_raw_warning(raw_topic))
         for key, (recv, sent, dropped) in self._counts.items():
             self.get_logger().debug("%s 收 %d 发 %d 丢 %d" % (key, recv, sent, dropped))

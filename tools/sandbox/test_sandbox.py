@@ -283,8 +283,11 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
         self.assertEqual(
             sorted(mods.keys()),
             [
-                "blind_sector", "delay", "drop", "ghost_obstacle", "noise",
-                "odom_drift", "odom_drop", "odom_freeze", "scan_stamp_drift", "spike",
+                "blind_sector", "delay", "drop", "ghost_obstacle",
+                "link_cmd_delay", "link_odom_delay",
+                "mcu_cmd_timeout", "mcu_deadzone", "mcu_steer_bias",
+                "noise", "odom_drift", "odom_drop", "odom_freeze",
+                "scan_stamp_drift", "spike",
             ],
         )
 
@@ -397,6 +400,39 @@ class FaultBridgeTest(SandboxTempMixin, unittest.TestCase):
         # 6. odom_drop: rate=1.0 必丢帧
         odrop = self._load_template_module(root, "faults/odom_drop.py")
         self.assertIsNone(odrop.inject(_odom(0.0, 0.0), {"rate": 1.0, "cut_s": 0.0}, ctx))
+
+        # 7~11. MCU 控制与通信链路类故障
+        def _twist(vx=0.2, wz=0.3):
+            return types.SimpleNamespace(
+                linear=types.SimpleNamespace(x=vx),
+                angular=types.SimpleNamespace(z=wz),
+            )
+
+        dz = self._load_template_module(root, "faults/mcu_deadzone.py")
+        t_small = dz.inject(_twist(0.05, 0.05), {"scale": 0.5, "deadzone": 0.08}, ctx)
+        self.assertEqual(t_small.linear.x, 0.0)
+        self.assertEqual(t_small.angular.z, 0.0)
+        t_big = dz.inject(_twist(0.4, 0.2), {"scale": 0.5, "deadzone": 0.08}, ctx)
+        self.assertAlmostEqual(t_big.linear.x, 0.2, places=3)
+
+        bias = self._load_template_module(root, "faults/mcu_steer_bias.py")
+        t_inv = bias.inject(_twist(0.2, 0.5), {"wz_bias": 0.1, "invert_w": True}, ctx)
+        self.assertAlmostEqual(t_inv.angular.z, -0.4, places=3)
+
+        wdt = self._load_template_module(root, "faults/mcu_cmd_timeout.py")
+        t_cut = wdt.inject(_twist(0.3, 0.2), {"cut_s": 5.0, "period_s": 10.0}, ctx)
+        self.assertEqual(t_cut.linear.x, 0.0)
+        self.assertEqual(t_cut.angular.z, 0.0)
+
+        cdelay = self._load_template_module(root, "faults/link_cmd_delay.py")
+        ctx.current_key = "cmd_vel"
+        self.assertIsNone(cdelay.inject(_twist(), {"delay_s": 0.5}, ctx))
+        self.assertTrue(any(k == "cmd_vel" for _, k, _ in ctx.pending))
+
+        odelay = self._load_template_module(root, "faults/link_odom_delay.py")
+        ctx.current_key = "odom_raw"
+        self.assertIsNone(odelay.inject(_odom(0.0, 0.0), {"delay_s": 0.5, "jitter_s": 0.1}, ctx))
+        self.assertTrue(any(k == "odom_raw" for _, k, _ in ctx.pending))
 
 
 class BenchTest(unittest.TestCase):

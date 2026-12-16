@@ -363,7 +363,7 @@ BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.p
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
 PARAM_ARGS=()
-MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw)
+MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw -r /cmd_vel:=/cmd_vel/out)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
@@ -400,7 +400,7 @@ BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.p
 MAP="${MYBOT_SIM_MAP:-$HOME/maps/mock_partial.yaml}"
 rm -f "$MYBOT_SIM_ROOT/data/blocked.json"
 PARAM_ARGS=()
-MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw)
+MOCK_REMAPS=(-r /scan:=/scan_raw -r /odom:=/odom_raw -r /cmd_vel:=/cmd_vel/out)
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   PARAM_ARGS+=(--params-file "$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
@@ -440,7 +440,7 @@ EXTRA_ARGS=()
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /map:=/mock/map \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /cmd_vel:=/cmd_vel/out -r /map:=/mock/map \\
   -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
   -p publish_costmaps:=false -p publish_amcl:=false &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
@@ -466,7 +466,7 @@ EXTRA_ARGS=()
 if [ -f "$MYBOT_SIM_ROOT/config/explore.yaml" ]; then
   EXTRA_ARGS+=(explore_params_file:="$MYBOT_SIM_ROOT/config/explore.yaml")
 fi
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /map:=/mock/map \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /cmd_vel:=/cmd_vel/out -r /map:=/mock/map \\
   -p publish_map_tf:=false -p publish_odom_tf:=false -p enable_fake_nav:=false \\
   -p publish_costmaps:=false -p publish_amcl:=false \\
   -p slip_ratio:=0.8 -p slip_after_s:=15.0 -p slip_until_s:=45.0 &
@@ -491,7 +491,7 @@ elif [ -f "$MYBOT_SIM_ROOT/ws/install/setup.bash" ]; then
   source "$MYBOT_SIM_ROOT/ws/install/setup.bash"
 fi
 BRIDGE="${MYBOT_SANDBOX_DIR:-$HOME/fishbot_full_ws/tools/sandbox}/fault_bridge.py"
-ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw \\
+ros2 run fishbot_console mock_robot --ros-args -r /scan:=/scan_raw -r /odom:=/odom_raw -r /cmd_vel:=/cmd_vel/out \\
   -p slip_ratio:=1.0 -p slip_after_s:=8.0 &
 python3 "$BRIDGE" --ros-args -p root:="$MYBOT_SIM_ROOT" &
 ros2 launch fishbot_bringup urdf2tf.launch.py &
@@ -773,6 +773,88 @@ def inject(msg, args, ctx):
     if rate > 0.0 and ctx.random() < rate:
         return None
     return msg
+''',
+    "faults/mcu_deadzone.py": '''"""MCU 死区/动力衰减：模拟欠压、电机阻力或 PWM 死区（低于死区速度归零）"""
+LABEL = "MCU死区衰减"
+TOPIC = "/cmd_vel"
+ARGS = {"scale": 0.55, "deadzone": 0.08}
+
+
+def inject(msg, args, ctx):
+    if not (hasattr(msg, "linear") and hasattr(msg, "angular")):
+        return msg
+    scale = max(0.0, float(args.get("scale", 0.55)))
+    dz = max(0.0, float(args.get("deadzone", 0.08)))
+    vx = float(msg.linear.x)
+    wz = float(msg.angular.z)
+    msg.linear.x = 0.0 if abs(vx) < dz else vx * scale
+    msg.angular.z = 0.0 if abs(wz) < dz else wz * scale
+    return msg
+''',
+    "faults/mcu_steer_bias.py": '''"""MCU 跑偏/转向反相：模拟左右轮电机不对称偏航，或左右电机线接反（invert_w=true）"""
+LABEL = "MCU跑偏反相"
+TOPIC = "/cmd_vel"
+ARGS = {"wz_bias": 0.25, "invert_w": False}
+
+
+def inject(msg, args, ctx):
+    if not (hasattr(msg, "linear") and hasattr(msg, "angular")):
+        return msg
+    bias = float(args.get("wz_bias", 0.25))
+    invert_w = bool(args.get("invert_w", False))
+    vx = float(msg.linear.x)
+    wz = float(msg.angular.z)
+    if invert_w:
+        wz = -wz
+    if abs(vx) > 0.01 or abs(wz) > 0.01:
+        wz += bias
+    msg.angular.z = wz
+    return msg
+''',
+    "faults/mcu_cmd_timeout.py": '''"""MCU 急停/看门狗掉线：周期性把底盘速度指令清零，模拟串口断连或 ESP32 复位"""
+import time
+
+LABEL = "MCU看门狗停"
+TOPIC = "/cmd_vel"
+ARGS = {"cut_s": 3.5, "period_s": 12.0}
+
+_start = None
+
+
+def inject(msg, args, ctx):
+    global _start
+    if not (hasattr(msg, "linear") and hasattr(msg, "angular")):
+        return msg
+    cut_s = max(0.5, float(args.get("cut_s", 3.5)))
+    period_s = max(cut_s + 1.0, float(args.get("period_s", 12.0)))
+    now = time.monotonic()
+    if _start is None:
+        _start = now
+    if ((now - _start) % period_s) < cut_s:
+        msg.linear.x = 0.0
+        msg.angular.z = 0.0
+    return msg
+''',
+    "faults/link_cmd_delay.py": '''"""下行控制延迟：模拟 Wi-Fi/DDS 拥塞导致 /cmd_vel 滞后送达 MCU（易引起画龙/过冲）"""
+LABEL = "控制链路延迟"
+TOPIC = "/cmd_vel"
+ARGS = {"delay_s": 0.8}
+
+
+def inject(msg, args, ctx):
+    return ctx.delay(msg, max(0.0, float(args.get("delay_s", 0.8))))
+''',
+    "faults/link_odom_delay.py": '''"""上行反馈抖动延迟：模拟串口/Wi-Fi 抖动导致 /odom 随机延迟（触发链路延迟告警与定位抖动）"""
+LABEL = "反馈链路抖动"
+TOPIC = "/odom_raw"
+ARGS = {"delay_s": 0.6, "jitter_s": 0.3}
+
+
+def inject(msg, args, ctx):
+    base = max(0.0, float(args.get("delay_s", 0.6)))
+    jitter = max(0.0, float(args.get("jitter_s", 0.3)))
+    wait = max(0.0, base + (ctx.random() * 2.0 - 1.0) * jitter)
+    return ctx.delay(msg, wait)
 ''',
 }
 

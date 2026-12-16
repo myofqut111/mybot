@@ -64,7 +64,7 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
 注意：判据 `r_high = 0.60`、`r_low = 0.36`。`slip_ratio` 0.35 对应滑移率
 0.35，低于确认门槛，判据**不会**触发；沙盒场景用 0.8。
 
-## 故障模板（`faults/*.py`，共 10 类）
+## 故障模板（`faults/*.py`，共 15 类）
 
 - **雷达 `/scan_raw` 类（7 种）**：
   - `drop.py`（丢帧/断流）：支持概率丢帧 `rate` 与持续切断 `cut_s`（`rate <= 0` 时按 `cut_s` 周期切断）。
@@ -74,10 +74,16 @@ python3 -m unittest discover -s . -v         # 跑沙盒单元测试
   - `blind_sector.py`（雷达盲区）：把 `[start_deg, start_deg + width_deg]` 扇区置 `inf`，模拟遮挡/污渍/玻璃透射。
   - `ghost_obstacle.py`（鬼影障碍）：在车前 `center_deg ± width_deg/2` 凭空造出 `dist_m` 近距假墙，模拟反光/误检。
   - `scan_stamp_drift.py`（雷达时钟偏）：把 `/scan` 时间戳回拨 `offset_s` 秒，模拟未同步 NTP 触发 TF 外推/时间戳滞后告警。
-- **里程计 `/odom_raw` 类（3 种，全场景已接入 `/odom_raw -> /odom`）**：
+- **里程计与上行链路 `/odom_raw` 类（4 种，全场景已接入 `/odom_raw -> /odom`）**：
   - `odom_drift.py`（里程计偏漂）：放大位移比例 `scale` 并叠加偏航偏差 `yaw_bias`，模拟轮径误差/单侧打滑。
   - `odom_freeze.py`（编码器卡死）：每 `period_s` 秒冻结 `freeze_s` 秒位姿并把速度清零，模拟编码器掉线/MCU 卡顿。
   - `odom_drop.py`（里程计丢帧）：按概率或持续切断丢弃 `/odom`，模拟串口/CAN 通信抖动。
+  - `link_odom_delay.py`（反馈链路抖动）：把 `/odom` 随机延迟 `delay_s ± jitter_s` 秒，模拟串口/Wi-Fi 上行抖动。
+- **MCU 底盘执行与下行控制 `/cmd_vel -> /cmd_vel/out` 类（4 种，`sim_mapping*.sh` / `sim_slip.sh` 生效）**：
+  - `mcu_deadzone.py`（MCU死区衰减）：低于 `deadzone` 的微调速度归零、高于的按 `scale` 衰减，模拟欠压/电机阻力/PWM 死区。
+  - `mcu_steer_bias.py`（MCU跑偏反相）：持续叠加偏航 `wz_bias`，或设 `invert_w=true` 模拟左右电机接线接反。
+  - `mcu_cmd_timeout.py`（MCU看门狗停）：每 `period_s` 秒把底盘速度清零 `cut_s` 秒，模拟串口断连或 ESP32 看门狗复位急停。
+  - `link_cmd_delay.py`（控制链路延迟）：延迟 `/cmd_vel` 下行送达 `delay_s` 秒，模拟 Wi-Fi/DDS 拥塞引发控制画龙/过冲。
 
 ## 故障复位与 A/B 对照（GUI）
 
